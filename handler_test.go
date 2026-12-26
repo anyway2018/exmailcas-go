@@ -9,9 +9,6 @@ import (
 )
 
 func TestLoginFlowEndToEnd(t *testing.T) {
-	origWecom, origExmail := wecomAPIBase, exmailAPIBase
-	defer func() { wecomAPIBase, exmailAPIBase = origWecom, origExmail }()
-
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/serviceValidate":
@@ -55,8 +52,7 @@ func TestLoginFlowEndToEnd(t *testing.T) {
 	}))
 	defer mock.Close()
 
-	wecomAPIBase = mock.URL + "/cgi-bin"
-	exmailAPIBase = mock.URL + "/cgi-bin"
+	apiBase := mock.URL + "/cgi-bin"
 
 	cfg := &Config{
 		SchoolName:          "example",
@@ -76,9 +72,26 @@ func TestLoginFlowEndToEnd(t *testing.T) {
 		HTTPTimeout:         5 * time.Second,
 		TokenCacheSkew:      200 * time.Second,
 	}
-	srv, err := newServer(cfg, newLogger("error"))
-	if err != nil {
-		t.Fatalf("newServer 失败: %v", err)
+	client := newHTTPClient(cfg.HTTPTimeout)
+	srv := &server{
+		cfg:    cfg,
+		client: client,
+		resolver: &wecomResolver{
+			client:    client,
+			cfg:       cfg,
+			cache:     &tokenCache{},
+			apiBase:   apiBase,
+			userIDTpl: cfg.WecomUserIDTemplate,
+			mailField: cfg.WecomMailField,
+		},
+		exmail: &exmailClient{
+			client:  client,
+			cfg:     cfg,
+			cache:   &tokenCache{},
+			apiBase: apiBase,
+		},
+		metrics: newMetrics(),
+		logger:  newLogger("error"),
 	}
 
 	call := func(target string) string {
@@ -146,9 +159,6 @@ func TestHealthzMethodNotAllowed(t *testing.T) {
 // TestLoginFlowAccountDisabled 验证 status=2(禁用)/5(退出) 的成员被拦截，
 // 不换取一次性登录链接，直接兜底跳转。
 func TestLoginFlowAccountDisabled(t *testing.T) {
-	origWecom, origExmail := wecomAPIBase, exmailAPIBase
-	defer func() { wecomAPIBase, exmailAPIBase = origWecom, origExmail }()
-
 	var loginURLCalled bool
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -171,8 +181,7 @@ func TestLoginFlowAccountDisabled(t *testing.T) {
 	}))
 	defer mock.Close()
 
-	wecomAPIBase = mock.URL + "/cgi-bin"
-	exmailAPIBase = mock.URL + "/cgi-bin"
+	apiBase := mock.URL + "/cgi-bin"
 
 	cfg := &Config{
 		SchoolName:          "example",
@@ -192,9 +201,26 @@ func TestLoginFlowAccountDisabled(t *testing.T) {
 		HTTPTimeout:         5 * time.Second,
 		TokenCacheSkew:      200 * time.Second,
 	}
-	srv, err := newServer(cfg, newLogger("error"))
-	if err != nil {
-		t.Fatalf("newServer 失败: %v", err)
+	client := newHTTPClient(cfg.HTTPTimeout)
+	srv := &server{
+		cfg:    cfg,
+		client: client,
+		resolver: &wecomResolver{
+			client:    client,
+			cfg:       cfg,
+			cache:     &tokenCache{},
+			apiBase:   apiBase,
+			userIDTpl: cfg.WecomUserIDTemplate,
+			mailField: cfg.WecomMailField,
+		},
+		exmail: &exmailClient{
+			client:  client,
+			cfg:     cfg,
+			cache:   &tokenCache{},
+			apiBase: apiBase,
+		},
+		metrics: newMetrics(),
+		logger:  newLogger("error"),
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/login?ticket=ST-OK", nil)

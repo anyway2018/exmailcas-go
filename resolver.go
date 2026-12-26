@@ -28,6 +28,7 @@ func newMailResolver(cfg *Config, client *http.Client) (MailResolver, error) {
 			client:    client,
 			cfg:       cfg,
 			cache:     &tokenCache{},
+			apiBase:   defaultWecomAPIBase,
 			userIDTpl: cfg.WecomUserIDTemplate,
 			mailField: cfg.WecomMailField,
 		}, nil

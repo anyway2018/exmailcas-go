@@ -8,8 +8,9 @@ import (
 	"time"
 )
 
-// exmailAPIBase 为包变量而非常量，便于单元测试注入 httptest 服务地址。
-var exmailAPIBase = "https://api.exmail.qq.com/cgi-bin"
+// defaultExmailAPIBase 为腾讯企业邮 API 的默认基址。
+// 作为常量而非可变全局变量，测试通过 exmailClient.apiBase 字段注入 httptest 地址。
+const defaultExmailAPIBase = "https://api.exmail.qq.com/cgi-bin"
 
 type exmailTokenResp struct {
 	ErrCode     int    `json:"errcode"`
@@ -24,64 +25,72 @@ type exmailLoginURLResp struct {
 	LoginURL string `json:"login_url"`
 }
 
-// exmailAccessToken 获取并缓存腾讯企业邮 access_token。
+// exmailClient 封装腾讯企业邮 API 调用所需的依赖，避免包级可变全局变量。
+type exmailClient struct {
+	client  *http.Client
+	cfg     *Config
+	cache   *tokenCache // 企业邮 token 独立缓存
+	apiBase string      // API 基址，默认 defaultExmailAPIBase，测试可注入 httptest
+}
+
+// accessToken 获取并缓存腾讯企业邮 access_token。
 // 注意：企业邮与企业微信通讯录是两个独立的 token 体系，必须使用各自的 secret 分别获取。
 // force=true 表示跳过缓存强制刷新（用于 token 失效后的重试）。
 // 通过 lockRefresh 串行化上游 gettoken，配合二次 get 检查收敛并发刷新。
-func exmailAccessToken(ctx context.Context, client *http.Client, cfg *Config, cache *tokenCache, force bool) (string, error) {
+func (e *exmailClient) accessToken(ctx context.Context, force bool) (string, error) {
 	if !force {
-		if t := cache.get(); t != "" {
+		if t := e.cache.get(); t != "" {
 			return t, nil
 		}
 	}
 
-	unlock := cache.lockRefresh()
+	unlock := e.cache.lockRefresh()
 	defer unlock()
 
 	// 等待刷新锁期间，其他 goroutine 可能已写入新 token，二次检查直接复用
 	if !force {
-		if t := cache.get(); t != "" {
+		if t := e.cache.get(); t != "" {
 			return t, nil
 		}
 	}
 
-	u := buildURL(exmailAPIBase, "/gettoken", map[string]string{
-		"corpid":     cfg.ExmailCorpID,
-		"corpsecret": cfg.ExmailSecret,
+	u := buildURL(e.apiBase, "/gettoken", map[string]string{
+		"corpid":     e.cfg.ExmailCorpID,
+		"corpsecret": e.cfg.ExmailSecret,
 	})
 	var resp exmailTokenResp
-	if err := getJSON(ctx, client, u, &resp); err != nil {
+	if err := getJSON(ctx, e.client, u, &resp); err != nil {
 		return "", fmt.Errorf("企业邮 gettoken: %w", err)
 	}
 	if resp.ErrCode != 0 || resp.AccessToken == "" {
 		return "", fmt.Errorf("企业邮 gettoken 失败 errcode=%d errmsg=%s", resp.ErrCode, resp.ErrMsg)
 	}
-	ttl := time.Duration(resp.ExpiresIn)*time.Second - cfg.TokenCacheSkew
+	ttl := time.Duration(resp.ExpiresIn)*time.Second - e.cfg.TokenCacheSkew
 	if ttl < 60*time.Second {
 		ttl = 60 * time.Second
 	}
-	cache.set(resp.AccessToken, ttl)
+	e.cache.set(resp.AccessToken, ttl)
 	return resp.AccessToken, nil
 }
 
 // getLoginURL 用企业邮箱账号(biz_mail)换取一次性免密登录链接。
 // login_url 一次性有效且有效期短（约 300 秒），不可缓存、不可复用。
-func getLoginURL(ctx context.Context, client *http.Client, cfg *Config, cache *tokenCache, bizMail string) (string, error) {
+func (e *exmailClient) getLoginURL(ctx context.Context, bizMail string) (string, error) {
 	for attempt := 0; attempt < 2; attempt++ {
-		token, err := exmailAccessToken(ctx, client, cfg, cache, attempt > 0)
+		token, err := e.accessToken(ctx, attempt > 0)
 		if err != nil {
 			return "", err
 		}
-		u := buildURL(exmailAPIBase, "/service/get_login_url", map[string]string{
+		u := buildURL(e.apiBase, "/service/get_login_url", map[string]string{
 			"access_token": token,
 			"userid":       bizMail,
 		})
 		var resp exmailLoginURLResp
-		if err := getJSON(ctx, client, u, &resp); err != nil {
+		if err := getJSON(ctx, e.client, u, &resp); err != nil {
 			return "", fmt.Errorf("企业邮 get_login_url: %w", err)
 		}
 		if isTokenExpired(resp.ErrCode) && attempt == 0 {
-			cache.invalidate()
+			e.cache.invalidate()
 			continue
 		}
 		if resp.ErrCode != 0 || strings.TrimSpace(resp.LoginURL) == "" {

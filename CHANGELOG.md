@@ -1,5 +1,12 @@
 # 变更记录
 
+## v3.2.1 — 消除包级可变状态与启动错误处理规范化
+
+- **API 基址改为依赖注入**：删除 `wecomAPIBase` / `exmailAPIBase` 两个包级可变全局变量，改为常量 `defaultWecomAPIBase` / `defaultExmailAPIBase`，通过 `wecomResolver.apiBase` / `exmailClient.apiBase` 字段注入。消除「将来测试加 `t.Parallel()` 会触发数据竞争」的技术债；`exmailClient` 结构体同时封装企业邮的 client / cfg / cache 依赖。
+- **启动错误处理规范化**：`main.go` 中 `ListenAndServe` 失败不再在 goroutine 内 `os.Exit(1)`，改为通过 `errCh` 回传主流程，由 `select` 统一处理，保证 `defer` 清理逻辑不被跳过。
+- **测试重构**：`withWecomServer` / `withExmailServer` 等基于全局变量注入的 helper 改为返回 `apiBase` 字符串，测试通过结构体字段注入 mock 地址。
+- **check-env 加固**：识别 corpid 占位符 `ww_xxxxxxxxxxxx` 未被填写，实现真正的 fail-fast。
+
 ## v3.2.0 — 安全边界加固与并发刷新收敛
 
 - **账号禁用拦截**：`handleLogin` 在换取一次性登录链接前校验账号状态，`status=2`（已禁用）/`5`（退出企业）直接兜底跳转，不再为失效账号发放登录凭据；未激活（`4`）与未知（`0`）暂不拦截，避免通讯录未回填 status 的学校误伤正常成员。

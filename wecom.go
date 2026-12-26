@@ -8,8 +8,10 @@ import (
 	"time"
 )
 
-// wecomAPIBase 为包变量而非常量，便于单元测试注入 httptest 服务地址。
-var wecomAPIBase = "https://qyapi.weixin.qq.com/cgi-bin"
+// defaultWecomAPIBase 为企业微信通讯录 API 的默认基址。
+// 作为常量而非可变全局变量，测试通过 wecomResolver.apiBase 字段注入 httptest 地址，
+// 避免包级可变状态在并发/并行测试下产生数据竞争。
+const defaultWecomAPIBase = "https://qyapi.weixin.qq.com/cgi-bin"
 
 type wecomTokenResp struct {
 	ErrCode     int    `json:"errcode"`
@@ -34,6 +36,7 @@ type wecomResolver struct {
 	client    *http.Client
 	cfg       *Config
 	cache     *tokenCache
+	apiBase   string // 通讯录 API 基址，默认 defaultWecomAPIBase，测试可注入 httptest
 	userIDTpl string
 	mailField string
 }
@@ -55,7 +58,7 @@ func (r *wecomResolver) lookupMail(ctx context.Context, userID string) (string, 
 		if err != nil {
 			return "", 0, err
 		}
-		u := buildURL(wecomAPIBase, "/user/get", map[string]string{
+		u := buildURL(r.apiBase, "/user/get", map[string]string{
 			"access_token": token,
 			"userid":       userID,
 		})
@@ -104,7 +107,7 @@ func (r *wecomResolver) accessToken(ctx context.Context, force bool) (string, er
 		}
 	}
 
-	u := buildURL(wecomAPIBase, "/gettoken", map[string]string{
+	u := buildURL(r.apiBase, "/gettoken", map[string]string{
 		"corpid":     r.cfg.WecomCorpID,
 		"corpsecret": r.cfg.WecomSecret,
 	})

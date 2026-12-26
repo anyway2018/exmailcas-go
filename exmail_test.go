@@ -9,13 +9,13 @@ import (
 	"time"
 )
 
-func withExmailServer(t *testing.T, handler http.HandlerFunc) {
+// newExmailTestServer 启动 httptest 服务并返回其 API 基址（含 /cgi-bin 路径）。
+// 测试通过 exmailClient.apiBase 字段注入该地址，不再修改包级全局变量。
+func newExmailTestServer(t *testing.T, handler http.HandlerFunc) string {
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-	orig := exmailAPIBase
-	exmailAPIBase = srv.URL + "/cgi-bin"
-	t.Cleanup(func() { exmailAPIBase = orig })
+	return srv.URL + "/cgi-bin"
 }
 
 func testExmailConfig() *Config {
@@ -26,9 +26,19 @@ func testExmailConfig() *Config {
 	}
 }
 
+// newExmailClient 用测试 API 基址构造一个 exmailClient。
+func newExmailClient(apiBase string) *exmailClient {
+	return &exmailClient{
+		client:  http.DefaultClient,
+		cfg:     testExmailConfig(),
+		cache:   &tokenCache{},
+		apiBase: apiBase,
+	}
+}
+
 func TestGetLoginURLSuccessAndCache(t *testing.T) {
 	var tokenCalls, urlCalls int
-	withExmailServer(t, func(w http.ResponseWriter, r *http.Request) {
+	apiBase := newExmailTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/cgi-bin/gettoken":
 			tokenCalls++
@@ -43,10 +53,9 @@ func TestGetLoginURLSuccessAndCache(t *testing.T) {
 		}
 	})
 
-	cfg := testExmailConfig()
-	cache := &tokenCache{}
+	e := newExmailClient(apiBase)
 	for i := 0; i < 3; i++ {
-		got, err := getLoginURL(context.Background(), http.DefaultClient, cfg, cache, "shi@example.edu.cn")
+		got, err := e.getLoginURL(context.Background(), "shi@example.edu.cn")
 		if err != nil || got != "https://exmail.example.edu.cn/sso?code=ONCE" {
 			t.Fatalf("第 %d 次 getLoginURL 失败: got=%q err=%v", i, got, err)
 		}
@@ -59,7 +68,7 @@ func TestGetLoginURLSuccessAndCache(t *testing.T) {
 
 func TestGetLoginURLTokenRefresh(t *testing.T) {
 	var tokenCalls, urlCalls int
-	withExmailServer(t, func(w http.ResponseWriter, r *http.Request) {
+	apiBase := newExmailTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/cgi-bin/gettoken":
 			tokenCalls++
@@ -74,7 +83,8 @@ func TestGetLoginURLTokenRefresh(t *testing.T) {
 		}
 	})
 
-	got, err := getLoginURL(context.Background(), http.DefaultClient, testExmailConfig(), &tokenCache{}, "shi@example.edu.cn")
+	e := newExmailClient(apiBase)
+	got, err := e.getLoginURL(context.Background(), "shi@example.edu.cn")
 	if err != nil || got != "https://exmail.example.edu.cn/sso?code=ONCE" {
 		t.Fatalf("token 刷新重试失败: got=%q err=%v", got, err)
 	}
@@ -84,7 +94,7 @@ func TestGetLoginURLTokenRefresh(t *testing.T) {
 }
 
 func TestGetLoginURLError(t *testing.T) {
-	withExmailServer(t, func(w http.ResponseWriter, r *http.Request) {
+	apiBase := newExmailTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/cgi-bin/gettoken":
 			_, _ = w.Write([]byte(`{"errcode":0,"access_token":"TOK_EXMAIL","expires_in":7200}`))
@@ -92,16 +102,20 @@ func TestGetLoginURLError(t *testing.T) {
 			_, _ = w.Write([]byte(`{"errcode":60011,"errmsg":"no privilege"}`))
 		}
 	})
-	if _, err := getLoginURL(context.Background(), http.DefaultClient, testExmailConfig(), &tokenCache{}, "shi@example.edu.cn"); err == nil {
+
+	e := newExmailClient(apiBase)
+	if _, err := e.getLoginURL(context.Background(), "shi@example.edu.cn"); err == nil {
 		t.Fatalf("企业邮返回 60011 应报错")
 	}
 }
 
 func TestExmailTokenErrorNotLeakSecret(t *testing.T) {
-	withExmailServer(t, func(w http.ResponseWriter, r *http.Request) {
+	apiBase := newExmailTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"errcode":40001,"errmsg":"invalid credential"}`))
 	})
-	_, err := exmailAccessToken(context.Background(), http.DefaultClient, testExmailConfig(), &tokenCache{}, false)
+
+	e := newExmailClient(apiBase)
+	_, err := e.accessToken(context.Background(), false)
 	if err == nil || !strings.Contains(err.Error(), "40001") {
 		t.Fatalf("应返回含 errcode 的错误: %v", err)
 	}

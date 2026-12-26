@@ -8,12 +8,12 @@ import (
 
 // server 承载所有依赖，供各 HTTP handler 使用。
 type server struct {
-	cfg         *Config
-	client      *http.Client
-	resolver    MailResolver // 工号->邮箱映射，可插拔
-	exmailToken *tokenCache  // 企业邮 token 独立缓存
-	metrics     *metrics
-	logger      *slog.Logger
+	cfg      *Config
+	client   *http.Client
+	resolver MailResolver  // 工号->邮箱映射，可插拔
+	exmail   *exmailClient // 企业邮 API 客户端（含独立 token 缓存）
+	metrics  *metrics
+	logger   *slog.Logger
 }
 
 func newServer(cfg *Config, logger *slog.Logger) (*server, error) {
@@ -23,12 +23,17 @@ func newServer(cfg *Config, logger *slog.Logger) (*server, error) {
 		return nil, err
 	}
 	return &server{
-		cfg:         cfg,
-		client:      client,
-		resolver:    resolver,
-		exmailToken: &tokenCache{},
-		metrics:     newMetrics(),
-		logger:      logger,
+		cfg:      cfg,
+		client:   client,
+		resolver: resolver,
+		exmail: &exmailClient{
+			client:  client,
+			cfg:     cfg,
+			cache:   &tokenCache{},
+			apiBase: defaultExmailAPIBase,
+		},
+		metrics: newMetrics(),
+		logger:  logger,
 	}, nil
 }
 
@@ -83,7 +88,7 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 第四步：用邮箱账号换取腾讯企业邮一次性免密登录链接
-	loginURL, err := getLoginURL(ctx, s.client, s.cfg, s.exmailToken, info.Mail)
+	loginURL, err := s.exmail.getLoginURL(ctx, info.Mail)
 	if err != nil {
 		s.metrics.incFailure("get_login_url")
 		s.logger.Warn("get_login_url failed",

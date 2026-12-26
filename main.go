@@ -62,7 +62,10 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 	}
 
-	// 在 goroutine 中启动，主 goroutine 等待退出信号以优雅关闭
+	// 在 goroutine 中启动，主 goroutine 等待退出信号以优雅关闭。
+	// 启动错误通过 errCh 回传主流程处理，而非在 goroutine 内 os.Exit，
+	// 这样主流程的 defer 清理（若有）仍能正常执行。
+	errCh := make(chan error, 1)
 	go func() {
 		logger.Info("mailcas-go 启动",
 			"version", version,
@@ -71,15 +74,21 @@ func main() {
 		)
 		logger.Info("运行配置摘要", cfg.summary()...)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			logger.Error("HTTP 服务异常退出", "err", err)
-			os.Exit(1)
+			errCh <- err
 		}
 	}()
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
-	logger.Info("收到退出信号，正在优雅关闭")
+
+	select {
+	case err := <-errCh:
+		// 启动失败（如端口被占用）：记录后以非零码退出
+		logger.Error("HTTP 服务异常退出", "err", err)
+		os.Exit(1)
+	case <-quit:
+		logger.Info("收到退出信号，正在优雅关闭")
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

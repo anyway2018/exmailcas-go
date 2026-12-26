@@ -8,13 +8,13 @@ import (
 	"time"
 )
 
-func withWecomServer(t *testing.T, handler http.HandlerFunc) {
+// newWecomTestServer 启动一个 httptest 服务并返回其 API 基址（含 /cgi-bin 路径）。
+// 测试通过 wecomResolver.apiBase 字段注入该地址，不再修改包级全局变量。
+func newWecomTestServer(t *testing.T, handler http.HandlerFunc) string {
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-	orig := wecomAPIBase
-	wecomAPIBase = srv.URL + "/cgi-bin"
-	t.Cleanup(func() { wecomAPIBase = orig })
+	return srv.URL + "/cgi-bin"
 }
 
 func testWecomConfig() *Config {
@@ -26,7 +26,7 @@ func testWecomConfig() *Config {
 }
 
 func TestWecomResolverTemplateAndField(t *testing.T) {
-	withWecomServer(t, func(w http.ResponseWriter, r *http.Request) {
+	apiBase := newWecomTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/cgi-bin/gettoken":
 			_, _ = w.Write([]byte(`{"errcode":0,"access_token":"TOK","expires_in":7200}`))
@@ -47,22 +47,26 @@ func TestWecomResolverTemplateAndField(t *testing.T) {
 		}
 	})
 
+	newResolver := func(tpl, field string) *wecomResolver {
+		return &wecomResolver{client: http.DefaultClient, cfg: testWecomConfig(), cache: &tokenCache{}, apiBase: apiBase, userIDTpl: tpl, mailField: field}
+	}
+
 	// 情形 A：工号直接等于 userid，取 biz_mail
-	r1 := &wecomResolver{client: http.DefaultClient, cfg: testWecomConfig(), cache: &tokenCache{}, userIDTpl: "{uid}", mailField: "biz_mail"}
+	r1 := newResolver("{uid}", "biz_mail")
 	info, err := r1.Resolve(context.Background(), "24548")
 	if err != nil || info.Mail != "shi@example.edu.cn" || info.Status != 1 {
 		t.Fatalf("情形 A 失败: info=%+v err=%v", info, err)
 	}
 
 	// 模板带前缀：stu{uid}
-	r2 := &wecomResolver{client: http.DefaultClient, cfg: testWecomConfig(), cache: &tokenCache{}, userIDTpl: "stu{uid}", mailField: "biz_mail"}
+	r2 := newResolver("stu{uid}", "biz_mail")
 	info, err = r2.Resolve(context.Background(), "90012")
 	if err != nil || info.Mail != "stu90012@stu.example.edu.cn" {
 		t.Fatalf("模板带前缀失败: info=%+v err=%v", info, err)
 	}
 
 	// 取 email 字段
-	r3 := &wecomResolver{client: http.DefaultClient, cfg: testWecomConfig(), cache: &tokenCache{}, userIDTpl: "{uid}", mailField: "email"}
+	r3 := newResolver("{uid}", "email")
 	info, err = r3.Resolve(context.Background(), "24548")
 	if err != nil || info.Mail != "shi@personal.com" {
 		t.Fatalf("email 字段失败: info=%+v err=%v", info, err)
@@ -76,7 +80,7 @@ func TestWecomResolverTemplateAndField(t *testing.T) {
 
 func TestWecomResolverTokenRefresh(t *testing.T) {
 	var tokenCalls, userCalls int
-	withWecomServer(t, func(w http.ResponseWriter, r *http.Request) {
+	apiBase := newWecomTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/cgi-bin/gettoken":
 			tokenCalls++
@@ -91,7 +95,7 @@ func TestWecomResolverTokenRefresh(t *testing.T) {
 		}
 	})
 
-	r := &wecomResolver{client: http.DefaultClient, cfg: testWecomConfig(), cache: &tokenCache{}, userIDTpl: "{uid}", mailField: "biz_mail"}
+	r := &wecomResolver{client: http.DefaultClient, cfg: testWecomConfig(), cache: &tokenCache{}, apiBase: apiBase, userIDTpl: "{uid}", mailField: "biz_mail"}
 	info, err := r.Resolve(context.Background(), "24548")
 	if err != nil || info.Mail != "shi@example.edu.cn" {
 		t.Fatalf("token 刷新重试失败: info=%+v err=%v", info, err)
