@@ -1,0 +1,56 @@
+# Gitee Go 流水线配置
+# 触发时机：推送到 main / master 分支时自动执行
+# 验证内容：gofmt 格式检查 -> go vet 静态检查 -> 单元测试 -> 编译
+# 说明：本文件与 .github/workflows/ci.yml 保持一致的验证步骤，
+#       供在 Gitee 平台启用「Gitee Go」构建后使用。
+#
+# 启用方式：仓库 -> 服务 -> Gitee Go -> 新建流水线，选择「代码仓流水线」，
+#          关联本文件后即可在每次 push 时自动触发。
+
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+
+stages:
+  - name: test
+    displayName: 编译与测试
+    steps:
+      - name: checkout
+        uses: checkout
+        with:
+          submodules: false
+
+      - name: setup-go
+        displayName: 安装 Go 1.21
+        uses: setup-go
+        with:
+          go-version: "1.21"
+
+      - name: gofmt
+        displayName: 格式检查
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "以下文件未按 gofmt 格式化，请执行 gofmt -w 后重新提交："
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: vet
+        displayName: 静态检查
+        run: go vet ./...
+
+      - name: test
+        displayName: 单元测试
+        run: go test -v ./...
+
+      - name: build
+        displayName: 编译
+        run: |
+          CGO_ENABLED=0 go build -trimpath \
+            -ldflags="-s -w -X main.version=ci -X main.commit=$(git rev-parse --short HEAD 2>/dev/null || echo none)" \
+            -o /tmp/mailcas .
