@@ -1,0 +1,10 @@
+# 统一换行符与编码规范
+# 源码统一 LF（Go 源码、脚本、Dockerfile、CI 配置在 Linux 构建/运行，LF 最安全）
+* text=auto eol=lf
+
+# 二进制文件不做换行符转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary

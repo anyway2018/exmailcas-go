@@ -1,0 +1,37 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+)
+
+// MailInfo 是映射结果：邮箱登录账号 + 账号状态（仅用于日志/审计）。
+type MailInfo struct {
+	Mail   string // 传给企业邮 get_login_url 的登录账号，如 user@example.edu.cn
+	Status int    // 上游返回的账号状态，供日志审计，0 表示未知
+}
+
+// MailResolver 把 CAS 校验得到的身份标识（通常是工号）解析为邮箱登录账号。
+// 不同学校的数据源可能不同（企业微信通讯录 / 自建接口 / 数据库 / CAS 属性等），
+// 只需实现本接口并在 newMailResolver 中注册，主流程 handler 无需改动。
+type MailResolver interface {
+	Resolve(ctx context.Context, identity string) (MailInfo, error)
+}
+
+// newMailResolver 按配置选择映射实现。
+// 未来新增数据源时，在此增加 case 即可。
+func newMailResolver(cfg *Config, client *http.Client) (MailResolver, error) {
+	switch cfg.MailResolver {
+	case "wecom":
+		return &wecomResolver{
+			client:    client,
+			cfg:       cfg,
+			cache:     &tokenCache{},
+			userIDTpl: cfg.WecomUserIDTemplate,
+			mailField: cfg.WecomMailField,
+		}, nil
+	default:
+		return nil, fmt.Errorf("未注册的映射来源: %s", cfg.MailResolver)
+	}
+}

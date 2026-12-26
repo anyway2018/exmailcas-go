@@ -1,0 +1,123 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+)
+
+// version / commit 由构建时通过 -ldflags -X 注入，便于运维定位当前运行版本。
+// 未注入时显示为 dev，不影响本地运行与测试。
+var (
+	version = "dev"
+	commit  = "none"
+)
+
+func main() {
+	cfg, err := loadConfig()
+	if err != nil {
+		// 配置错误时 fail fast，避免带着空密钥或错误地址上线
+		slog.Error("配置加载失败", "err", err)
+		os.Exit(1)
+	}
+
+	logger := newLogger(cfg.LogLevel)
+	srv, err := newServer(cfg, logger)
+	if err != nil {
+		logger.Error("初始化失败", "err", err)
+		os.Exit(1)
+	}
+
+	mux := http.NewServeMux()
+	// 健康检查与指标接口固定挂载，不受 LOGIN_PATH 影响
+	mux.HandleFunc("/healthz", srv.handleHealthz)
+	mux.HandleFunc("/metrics", srv.metrics.handleMetrics)
+
+	// 登录入口：LOGIN_PATH 为 "/" 时直接兜底所有未匹配路径；
+	// 否则单独注册 LOGIN_PATH，并把根路径也指向登录入口以兼容直接访问域名。
+	if cfg.LoginPath == "/" {
+		mux.HandleFunc("/", srv.handleLogin)
+	} else {
+		mux.HandleFunc(cfg.LoginPath, srv.handleLogin)
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/" {
+				srv.handleLogin(w, r)
+				return
+			}
+			http.NotFound(w, r)
+		})
+	}
+
+	httpServer := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           recoverMiddleware(srv, mux),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	// 在 goroutine 中启动，主 goroutine 等待退出信号以优雅关闭
+	go func() {
+		logger.Info("mailcas-go 启动",
+			"version", version,
+			"commit", commit,
+			"listen", cfg.ListenAddr,
+		)
+		logger.Info("运行配置摘要", cfg.summary()...)
+		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			logger.Error("HTTP 服务异常退出", "err", err)
+			os.Exit(1)
+		}
+	}()
+
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	<-quit
+	logger.Info("收到退出信号，正在优雅关闭")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := httpServer.Shutdown(ctx); err != nil {
+		logger.Error("优雅关闭超时", "err", err)
+	}
+	logger.Info("mailcas-go 已停止")
+}
+
+// newLogger 按日志级别构造 JSON 结构化日志器，输出到 stdout。
+func newLogger(level string) *slog.Logger {
+	var lv slog.Level
+	switch level {
+	case "debug":
+		lv = slog.LevelDebug
+	case "warn":
+		lv = slog.LevelWarn
+	case "error":
+		lv = slog.LevelError
+	default:
+		lv = slog.LevelInfo
+	}
+	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: lv}))
+}
+
+// recoverMiddleware 兜住 handler 中未预料的 panic，避免单个请求拖垮整个进程。
+// 记录错误日志并返回 500，而不是让 net/http 直接关闭连接。
+func recoverMiddleware(srv *server, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				srv.logger.Error("handler panic",
+					"path", r.URL.Path,
+					"panic", fmt.Sprint(rec),
+				)
+				http.Error(w, "internal server error", http.StatusInternalServerError)
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}

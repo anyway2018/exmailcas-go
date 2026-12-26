@@ -1,0 +1,225 @@
+package main
+
+import (
+	"fmt"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config 保存服务运行所需的全部配置，均来自环境变量。
+// 设计原则：代码里不含任何学校专属默认值，学校差异全部通过配置注入；
+// 敏感凭据不写入代码、不写入日志，仅通过环境变量或 .env 注入。
+type Config struct {
+	SchoolName string // 学校标识，仅用于日志区分（可选，例如 "example"）
+
+	ListenAddr    string // HTTP 监听地址，如 ":8080"
+	PublicBaseURL string // 本服务对外基址，如 https://mailcas.example.edu.cn（构造 CAS service 用）
+	LoginPath     string // 本服务登录/回调路由，同时作为 CAS service URL 的路径后缀，如 "/login"
+
+	CASBaseURL      string // CAS 认证中心基址，如 https://auth.example.edu.cn
+	CASLoginPath    string // CAS 登录路径，如 "/login" 或 "/cas/login"
+	CASValidatePath string // CAS 票据校验路径，如 "/serviceValidate" 或 "/cas/serviceValidate"
+
+	MailResolver string // 工号->邮箱映射来源，当前支持 "wecom"（企业微信通讯录）
+
+	WecomCorpID         string // 企业微信 corpid
+	WecomSecret         string // 企业微信 secret（建议用「自建应用」secret，见下方说明）
+	WecomUserIDTemplate string // 工号到企业微信 userid 的模板，'{uid}' 代表 CAS 工号
+	WecomMailField      string // 从通讯录成员取哪个邮箱字段：biz_mail / email
+
+	ExmailCorpID string // 腾讯企业邮 corpid
+	ExmailSecret string // 企业邮 login_secret（用于 get_login_url）
+
+	FallbackURL    string        // 任何环节失败时的兜底跳转地址
+	HTTPTimeout    time.Duration // 单次上游 HTTP 请求超时
+	TokenCacheSkew time.Duration // token 提前过期时间，避免临界失效
+	LogLevel       string        // debug / info / warn / error
+}
+
+// serviceURL 返回注册给 CAS 的服务地址。
+// 固定为 PUBLIC_BASE_URL + LOGIN_PATH，保证 login 跳转与 serviceValidate 校验
+// 使用完全一致的 service 参数（CAS 协议要求二者严格相等）。
+func (c *Config) serviceURL() string {
+	return c.PublicBaseURL + c.LoginPath
+}
+
+// casLoginRedirect 返回将浏览器重定向到 CAS 登录页的 URL。
+func (c *Config) casLoginRedirect() string {
+	return c.CASBaseURL + c.CASLoginPath + "?service=" + url.QueryEscape(c.serviceURL())
+}
+
+// loadConfig 从环境变量加载并校验全部配置。
+// 任何必填项缺失或非法值都会返回错误，调用方据此 fail fast 拒绝启动。
+func loadConfig() (*Config, error) {
+	cfg := &Config{
+		SchoolName:          getEnv("SCHOOL_NAME", ""),
+		ListenAddr:          getEnv("LISTEN_ADDR", ":8080"),
+		PublicBaseURL:       strings.TrimRight(getEnv("PUBLIC_BASE_URL", ""), "/"),
+		LoginPath:           normalizePath(getEnv("LOGIN_PATH", "/login")),
+		CASBaseURL:          strings.TrimRight(getEnv("CAS_BASE_URL", ""), "/"),
+		CASLoginPath:        normalizePath(getEnv("CAS_LOGIN_PATH", "/login")),
+		CASValidatePath:     normalizePath(getEnv("CAS_VALIDATE_PATH", "/serviceValidate")),
+		MailResolver:        strings.ToLower(getEnv("MAIL_RESOLVER", "wecom")),
+		WecomCorpID:         getEnv("WXWORK_CORPID", ""),
+		WecomSecret:         getEnv("WXWORK_CONTACT_SECRET", ""),
+		WecomUserIDTemplate: getEnv("WXWORK_USERID_TEMPLATE", "{uid}"),
+		WecomMailField:      strings.ToLower(getEnv("WXWORK_MAIL_FIELD", "biz_mail")),
+		ExmailCorpID:        getEnv("EXMAIL_CORPID", ""),
+		ExmailSecret:        getEnv("EXMAIL_LOGIN_SECRET", ""),
+		FallbackURL:         getEnv("FALLBACK_URL", ""),
+		LogLevel:            strings.ToLower(getEnv("LOG_LEVEL", "info")),
+	}
+
+	// 数值项解析
+	skewSec, err := strconv.Atoi(getEnv("TOKEN_CACHE_SKEW_SEC", "200"))
+	if err != nil || skewSec < 0 {
+		return nil, fmt.Errorf("TOKEN_CACHE_SKEW_SEC 必须是非负整数")
+	}
+	cfg.TokenCacheSkew = time.Duration(skewSec) * time.Second
+
+	timeoutSec, err := strconv.Atoi(getEnv("HTTP_TIMEOUT_SEC", "10"))
+	if err != nil || timeoutSec <= 0 {
+		return nil, fmt.Errorf("HTTP_TIMEOUT_SEC 必须是正整数")
+	}
+	cfg.HTTPTimeout = time.Duration(timeoutSec) * time.Second
+
+	// 必填项校验：缺失则启动失败（fail fast），避免带着空密钥或误连默认学校上线
+	required := map[string]string{
+		"PUBLIC_BASE_URL":       cfg.PublicBaseURL,
+		"CAS_BASE_URL":          cfg.CASBaseURL,
+		"FALLBACK_URL":          cfg.FallbackURL,
+		"WXWORK_CORPID":         cfg.WecomCorpID,
+		"WXWORK_CONTACT_SECRET": cfg.WecomSecret,
+		"EXMAIL_CORPID":         cfg.ExmailCorpID,
+		"EXMAIL_LOGIN_SECRET":   cfg.ExmailSecret,
+	}
+	for name, val := range required {
+		if val == "" {
+			return nil, fmt.Errorf("缺少必填环境变量 %s", name)
+		}
+	}
+
+	// URL 格式校验：必须是可解析的绝对 http/https URL
+	for name, val := range map[string]string{
+		"PUBLIC_BASE_URL": cfg.PublicBaseURL,
+		"CAS_BASE_URL":    cfg.CASBaseURL,
+		"FALLBACK_URL":    cfg.FallbackURL,
+	} {
+		if err := validateHTTPURL(name, val); err != nil {
+			return nil, err
+		}
+	}
+
+	// 路径校验
+	for name, val := range map[string]string{
+		"LOGIN_PATH":        cfg.LoginPath,
+		"CAS_LOGIN_PATH":    cfg.CASLoginPath,
+		"CAS_VALIDATE_PATH": cfg.CASValidatePath,
+	} {
+		if !strings.HasPrefix(val, "/") {
+			return nil, fmt.Errorf("%s 必须以 / 开头", name)
+		}
+	}
+
+	// LOGIN_PATH 不能与内建端点冲突
+	if cfg.LoginPath == "/healthz" || cfg.LoginPath == "/metrics" {
+		return nil, fmt.Errorf("LOGIN_PATH 不能为内建端点 %s", cfg.LoginPath)
+	}
+
+	// 映射来源与字段白名单校验
+	if cfg.MailResolver != "wecom" {
+		return nil, fmt.Errorf("不支持的 MAIL_RESOLVER=%q，当前仅支持 wecom", cfg.MailResolver)
+	}
+	if cfg.WecomMailField != "biz_mail" && cfg.WecomMailField != "email" {
+		return nil, fmt.Errorf("不支持的 WXWORK_MAIL_FIELD=%q，仅支持 biz_mail / email", cfg.WecomMailField)
+	}
+	if !strings.Contains(cfg.WecomUserIDTemplate, "{uid}") {
+		return nil, fmt.Errorf("WXWORK_USERID_TEMPLATE 必须包含占位符 {uid}")
+	}
+	if !isValidLogLevel(cfg.LogLevel) {
+		return nil, fmt.Errorf("不支持的 LOG_LEVEL=%q", cfg.LogLevel)
+	}
+	return cfg, nil
+}
+
+// validateHTTPURL 校验 URL 必须是 http/https 绝对地址，且主机名非空。
+// 相比仅检查前缀，这里用 url.Parse 彻底拒绝 "http://" 这类残缺值。
+func validateHTTPURL(name, val string) error {
+	u, err := url.Parse(val)
+	if err != nil {
+		return fmt.Errorf("%s 不是合法的 URL: %v", name, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("%s 必须以 http:// 或 https:// 开头", name)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("%s 缺少主机名", name)
+	}
+	return nil
+}
+
+// isValidLogLevel 判断日志级别是否在允许范围内。
+func isValidLogLevel(lv string) bool {
+	switch lv {
+	case "debug", "info", "warn", "error":
+		return true
+	default:
+		return false
+	}
+}
+
+// normalizePath 保证路径以 / 开头，并去掉尾部斜杠（根路径 "/" 除外）。
+func normalizePath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "/"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	if len(p) > 1 {
+		p = strings.TrimRight(p, "/")
+	}
+	return p
+}
+
+// summary 返回脱敏后的关键配置摘要，供启动日志核对"是否填对了学校"。
+// 绝不输出任何 secret，corpid 仅显示前后各 4 位。
+func (c *Config) summary() []any {
+	return []any{
+		"school", c.SchoolName,
+		"service_url", c.serviceURL(),
+		"cas_login", c.CASBaseURL + c.CASLoginPath,
+		"cas_validate", c.CASBaseURL + c.CASValidatePath,
+		"resolver", c.MailResolver,
+		"userid_template", c.WecomUserIDTemplate,
+		"mail_field", c.WecomMailField,
+		"fallback_url", c.FallbackURL,
+		"wxwork_corpid", maskID(c.WecomCorpID),
+		"exmail_corpid", maskID(c.ExmailCorpID),
+		"http_timeout", c.HTTPTimeout.String(),
+		"token_cache_skew", c.TokenCacheSkew.String(),
+		"log_level", c.LogLevel,
+	}
+}
+
+// maskID 对 corpid 做脱敏，仅保留前后各 4 位，避免完整标识出现在日志中。
+func maskID(s string) string {
+	if len(s) <= 8 {
+		return "****"
+	}
+	return s[:4] + "****" + s[len(s)-4:]
+}
+
+func getEnv(key, def string) string {
+	if v, ok := os.LookupEnv(key); ok {
+		v = strings.TrimSpace(v)
+		if v != "" {
+			return v
+		}
+	}
+	return def
+}

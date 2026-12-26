@@ -1,0 +1,99 @@
+# mailcas-go
+
+配置驱动的 **CAS → 腾讯企业邮** 单点登录网关（Go 标准库实现）。
+
+> 用户点击单点链接 → 校验学校 CAS 2.0 登录态拿到工号 → 按配置查询企业微信通讯录取「企业邮箱」`biz_mail` → 换取腾讯企业邮一次性免密链接 → 302 跳转进邮箱。
+
+**适用场景**：任何使用 CAS 统一身份认证、并使用腾讯企业邮（或企业微信「企业邮箱」）的学校。每所学校下载本项目后，在**自己的一台服务器**上用 `docker compose` 独立部署一个实例，只需改 `.env`、不需要改代码。
+
+## 核心特性
+
+- **零代码接入**：全部学校差异（CAS 地址与路径、回调路由、工号→邮箱映射、兜底地址、超时）都通过环境变量配置，代码不含任何学校专属默认值。
+- **纯标准库**：`go.mod` 无任何第三方依赖，单二进制 + 单容器，适合学校内网离线编译与部署。
+- **无状态、不落库**：token 仅缓存在进程内存，无 MySQL / Redis 依赖；重启即重新取 token。
+- **安全基线**：只读根文件系统、非 root 运行、丢弃全部 capabilities、TLS 证书校验、结构化脱敏日志、`Cache-Control: no-store` 防重放。
+- **可观测性**：`/healthz` 健康检查、`/metrics` Prometheus 指标、构建版本注入。
+- **工程规范**：单元测试、`go vet`、`make check-env`、GitHub Actions CI。
+
+## 快速开始（一校一份，三步上线）
+
+```bash
+# 1. 复制并填写配置（把本校必填项填真实值，见 docs/00-配置参考.md）
+cp .env.example .env
+vim .env && chmod 600 .env
+make check-env            # 校验必填项已填、无「请填写」占位符
+
+# 2. 一键构建并启动
+docker compose up -d --build
+
+# 3. 验证健康检查与版本
+curl http://127.0.0.1:8080/healthz   # 返回 ok
+curl http://127.0.0.1:8080/metrics   # 查看指标与 mailcas_build_info
+```
+
+前置 Nginx 反代（HTTPS、域名绑定、保护 `/metrics`）见 [docs/02-部署指南.md](docs/02-部署指南.md)。
+
+## 单点登录流程
+
+```
+浏览器访问 /login
+  │
+  ├─ 无 ticket 参数
+  │     └─ 302 -> <CAS_BASE_URL><CAS_LOGIN_PATH>?service=<PUBLIC_BASE_URL><LOGIN_PATH>
+  │
+  └─ 带 ticket=ST-xxx（CAS 登录完成后回调）
+        │
+        ├─ 1. 校验 CAS 票据，取得身份标识（通常是工号）
+        ├─ 2. 按配置把工号映射为邮箱账号（默认查企业微信通讯录 biz_mail）
+        ├─ 3. 校验账号状态（已禁用/已退出成员直接兜底拦截）
+        ├─ 4. 用邮箱账号换取企业邮一次性免密登录链接（约 300 秒有效）
+        └─ 5. 302 跳转进入企业邮
+```
+
+任一环节失败，都 302 到 `FALLBACK_URL`，用户不会看到 500 错误页。
+
+## 目录结构
+
+```
+mailcas-go/
+├── main.go               # 入口、路由、优雅退出、panic 恢复、日志初始化
+├── config.go             # 配置加载、校验、service/CAS URL 构造、脱敏配置摘要
+├── resolver.go           # MailResolver 接口与映射来源工厂（可插拔）
+├── wecom.go              # wecomResolver：企业微信通讯录 gettoken + user/get
+├── cas.go                # CAS 2.0 ST 票据校验（XML）
+├── exmail.go             # 腾讯企业邮：gettoken + get_login_url
+├── httpclient.go         # 带超时与 TLS 校验的 HTTP 客户端
+├── token.go              # 并发安全的 token 缓存
+├── handler.go            # /login 主流程编排 + /healthz
+├── metrics.go            # /metrics Prometheus 指标
+├── *_test.go             # 单元测试
+├── Makefile              # build / test / vet / fmt / check-env / docker-*
+├── Dockerfile            # 多阶段构建，静态二进制，版本注入
+├── docker-compose.yml    # 单实例编排 + 安全加固
+├── .env.example          # 配置模板（每校复制一份 .env）
+├── .github/workflows/ci.yml  # CI：vet / test / build / docker build
+├── go.mod
+├── README.md             # 本文件
+├── CHANGELOG.md          # 版本变更记录
+└── docs/
+    ├── 00-配置参考.md          # 全部配置项、校验规则、映射扩展方式
+    ├── 01-开发指南.md          # 代码结构、业务流程、本地运行与测试
+    ├── 02-部署指南.md          # 环境准备、凭据获取、Docker/Nginx、升级回滚
+    ├── 03-接入验收清单.md      # 部署上线前的检查清单与验收用例
+    └── 04-运维与故障排查.md    # 日常维护、监控指标、告警、错误码速查
+```
+
+## 文档导航
+
+- [配置参考](docs/00-配置参考.md) — 全部配置项、校验规则、映射来源扩展
+- [开发指南](docs/01-开发指南.md) — 代码结构、业务流程、本地运行与测试
+- [部署指南](docs/02-部署指南.md) — 环境准备、凭据获取、Docker/Nginx 配置、升级回滚
+- [接入验收清单](docs/03-接入验收清单.md) — 上线前检查清单与端到端验收用例
+- [运维与故障排查](docs/04-运维与故障排查.md) — 日常维护、监控指标、告警、错误码速查
+
+## 安全提示
+
+- `.env` 含明文密钥，**不要提交到 Git**，权限设为 `600`。
+- 上线前轮换从旧服务器拷贝出的全部密钥（企业微信自建应用 secret、企业邮 login_secret）。
+- CAS 的 `service` URL（即 `PUBLIC_BASE_URL + LOGIN_PATH`）需在 CAS 服务端登记为可信；`CAS_BASE_URL`、`CAS_LOGIN_PATH`、`CAS_VALIDATE_PATH` 务必与本校 CAS 实际部署一致。
+- `/metrics` 建议用 Nginx 拒绝外网访问，仅对内网监控开放。

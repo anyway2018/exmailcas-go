@@ -1,0 +1,57 @@
+# 变更记录
+
+## v3.2.0 — 安全边界加固与并发刷新收敛
+
+- **账号禁用拦截**：`handleLogin` 在换取一次性登录链接前校验账号状态，`status=2`（已禁用）/`5`（退出企业）直接兜底跳转，不再为失效账号发放登录凭据；未激活（`4`）与未知（`0`）暂不拦截，避免通讯录未回填 status 的学校误伤正常成员。
+- **并发刷新 singleflight**：`tokenCache` 新增 `lockRefresh` 刷新锁，企业微信与企业邮的 `accessToken` 均在「二次 get 检查 + 串行刷新」模式下收敛并发刷新，避免 token 失效瞬间高并发请求各自刷 token 造成上游惊群与限流。
+- **健康检查方法校验**：`/healthz` 仅响应 `GET` / `HEAD`，其余方法返回 `405`。
+- **Prometheus 指标转义修正**：`mailcas_build_info` 的 label 输出由 `%q` 改为 `promLabel`，只做 Prometheus 认可的三类转义（`\\`、`\"`、`\n`），避免 version/commit 含特殊字符时产生不符合规范的输出。
+- **CI 格式检查强制化**：gofmt 检查由「仅提示」改为未格式化即 `exit 1`，阻止格式问题进入主干。
+- **测试覆盖**：新增 `TestTokenCacheConcurrentRefresh`（并发刷新只请求上游一次）、`TestLoginFlowAccountDisabled`（禁用账号拦截）、`TestHealthzMethodNotAllowed`、`TestPromLabel`。
+
+## v3.1.0 — 企业微信映射链路实战优化（真实部署踩坑沉淀）
+
+- **错误码可操作化**：新增 `wecomErrHint`，把企业微信常见错误码（`60020` IP 白名单、`48009` 权限、`60111` userid 不存在等）翻译成可直接照做的中文排查提示，直接写入日志，降低学校运维排查门槛。
+- **secret 选型纠正**：文档与配置注释全面纠正——读取 `biz_mail` 应使用**「自建应用」secret**，而非「通讯录同步」secret（企业微信自 2022 年起已禁止通讯录同步 secret 从新增 IP 读通讯录，报 `48009`）。
+- **上线前自检清单**：`docs/02-部署指南.md` 新增第 7 节「上线前自检清单」，把端口绑定（`127.0.0.1` vs `0.0.0.0`）、安全组、域名/IP 拼写、Casdoor service 登记、企业微信可信 IP 等高频坑逐项列出。
+- **测试覆盖**：新增 `TestWecomErrHint`，固化关键错误码必须有可操作提示的约束。
+- **安全**：`.env.test` 移除真实明文 secret，并在 `.gitignore` 中排除，避免凭据泄露。
+
+## v3.0.0 — 面向任意学校交付的重设计版本
+
+- **代码健壮性与安全加固**：
+  - 新增 panic 恢复中间件（`recoverMiddleware`），单个请求异常不再拖垮进程；
+  - 修复 `LOGIN_PATH="/"` 时的路由丢失问题，根路径与登录入口统一处理；
+  - 新增 `LOGIN_PATH` 与内建端点（`/healthz`、`/metrics`）的冲突校验；
+  - CAS XML 改用 `xml.Decoder` 严格模式解析，并显式说明 Go 标准库对 XXE 的天然免疫；
+  - URL 校验改用 `url.Parse`，彻底拒绝 `http://` 这类残缺值；
+  - `healthz` 响应补充 `Cache-Control: no-store`。
+- **部署与工程规范**：
+  - `docker-compose.yml` healthcheck 明确使用 busybox 自带的 `wget`，避免额外依赖；
+  - `Makefile` 的 `run` 目标增加 `.env` 存在性检查；
+  - `.gitignore` / `.dockerignore` 规范化。
+- **文档重写（通用化）**：
+  - 去除所有特定学校（华南农大 / NFU）与旧 PHP 系统专属内容；
+  - 新增 `docs/03-接入验收清单.md`，替换原「旧服务器切换方案」，面向新学校接入；
+  - README、配置参考、开发指南、部署指南、运维排障统一为通用表述。
+
+## v2.2.0 — 定位收敛为单校独立部署 + 轻量化与可观测性优化
+
+- **部署形态收敛**：明确定位为「每校下载项目、在自己服务器用 docker compose 单实例部署」，不实现多校共用服务器。
+- **安全加固**：只读根文件系统、tmpfs、cap_drop、no-new-privileges、非 root 运行。
+- **可观测性**：构建版本注入、`mailcas_build_info` 指标。
+
+## v2.1.0 — 生产就绪加固与可观测性
+
+- **安全加固**：302 统一加 `Cache-Control: no-store`，脱敏配置摘要。
+- **可观测性**：新增 `/metrics`。
+
+## v2.0.0 — 通用化与工程规范化
+
+- **去硬编码**：移除学校专属默认值，全部配置驱动。
+- **可插拔映射**：`MailResolver` 接口与工厂。
+- **单元测试**：配置、CAS、映射、企业邮、完整链路测试。
+
+## v1.0.0 — 初版
+
+- 用 Go 标准库实现 CAS 2.0 登录、企业微信通讯录取 `biz_mail`、腾讯企业邮 `get_login_url`、302 跳转、token 缓存、健康检查与 Docker 部署。

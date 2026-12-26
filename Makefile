@@ -1,0 +1,53 @@
+.PHONY: build test vet fmt run check-env docker-build docker-up docker-down clean
+
+APP := mailcas
+GO ?= go
+VERSION ?= $(shell git describe --tags --always 2>/dev/null || echo dev)
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
+LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)
+
+## 编译二进制（纯标准库，零外部依赖，注入版本信息）
+build:
+	$(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(APP) .
+
+## 运行全部单元测试
+test:
+	$(GO) test -v ./...
+
+## 静态检查
+vet:
+	$(GO) vet ./...
+
+## 格式化源码
+fmt:
+	$(GO) fmt ./...
+
+## 本地运行（需先准备 .env）
+run:
+	@test -f .env || { echo "缺少 .env，请先 cp .env.example .env 并填写真实值"; exit 1; }
+	set -a; . ./.env; set +a; $(GO) run .
+
+## 构建 Docker 镜像（注入版本信息）
+docker-build:
+	docker build --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) -t $(APP):latest .
+
+## 启动容器（需先准备 .env）
+docker-up:
+	docker compose up -d
+
+## 停止容器
+docker-down:
+	docker compose down
+
+## 检查 .env 必填项是否已填写（不含真实密钥校验）
+check-env:
+	@test -f .env || { echo "缺少 .env，请先 cp .env.example .env"; exit 1; }
+	@for k in PUBLIC_BASE_URL CAS_BASE_URL FALLBACK_URL WXWORK_CORPID WXWORK_CONTACT_SECRET EXMAIL_CORPID EXMAIL_LOGIN_SECRET; do \
+	  grep -qE "^$$k=.+" .env || { echo "缺少必填项 $$k"; exit 1; }; \
+	done
+	@if grep -qE '^([A-Z_]+)=请填写' .env; then echo ".env 中仍有「请填写」占位符，请先填真实值"; exit 1; fi
+	@echo "必填项检查通过"
+
+## 清理编译产物
+clean:
+	rm -f $(APP)

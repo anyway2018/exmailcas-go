@@ -1,0 +1,122 @@
+package main
+
+import (
+	"log/slog"
+	"net/http"
+	"time"
+)
+
+// server 承载所有依赖，供各 HTTP handler 使用。
+type server struct {
+	cfg         *Config
+	client      *http.Client
+	resolver    MailResolver // 工号->邮箱映射，可插拔
+	exmailToken *tokenCache  // 企业邮 token 独立缓存
+	metrics     *metrics
+	logger      *slog.Logger
+}
+
+func newServer(cfg *Config, logger *slog.Logger) (*server, error) {
+	client := newHTTPClient(cfg.HTTPTimeout)
+	resolver, err := newMailResolver(cfg, client)
+	if err != nil {
+		return nil, err
+	}
+	return &server{
+		cfg:         cfg,
+		client:      client,
+		resolver:    resolver,
+		exmailToken: &tokenCache{},
+		metrics:     newMetrics(),
+		logger:      logger,
+	}, nil
+}
+
+// handleLogin 是核心单点登录入口。
+//
+// 流程：无 ticket -> 302 到 CAS 登录页；带 ticket -> 校验 CAS 取工号 ->
+// 映射邮箱账号 -> 换取企业邮一次性免密链接 -> 302 进邮箱。
+//
+// 任一环节失败都 302 到 FALLBACK_URL，绝不向用户暴露 500 错误页。
+func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	ctx := r.Context()
+	logBase := []any{"school", s.cfg.SchoolName}
+
+	ticket := r.URL.Query().Get("ticket")
+	if ticket == "" {
+		// 第一步：未携带 ST 票据，重定向到 CAS 登录页
+		noStoreRedirect(w, r, s.cfg.casLoginRedirect())
+		return
+	}
+
+	// 第二步：用 ST 向 CAS 校验，取得身份标识（工号）
+	uid, err := validateCASTicket(ctx, s.client, s.cfg, ticket)
+	if err != nil {
+		s.metrics.incFailure("cas")
+		s.logger.Warn("cas validate failed",
+			append(logBase, "err", err, "elapsed_ms", time.Since(start).Milliseconds())...)
+		noStoreRedirect(w, r, s.cfg.FallbackURL)
+		return
+	}
+
+	// 第三步：按配置的映射来源，把工号解析为邮箱登录账号
+	info, err := s.resolver.Resolve(ctx, uid)
+	if err != nil {
+		s.metrics.incFailure("resolve")
+		s.logger.Warn("mail resolve failed",
+			append(logBase, "uid", uid, "err", err, "elapsed_ms", time.Since(start).Milliseconds())...)
+		noStoreRedirect(w, r, s.cfg.FallbackURL)
+		return
+	}
+
+	// 第三步半：账号状态校验。企业微信通讯录 status 语义：
+	//   1=已激活 2=已禁用 4=未激活 5=退出企业。
+	// 已禁用/已退出成员不允许换取一次性免密链接，直接兜底，避免给失效账号发放登录凭据。
+	// 未激活(4)与未知(0)暂不拦截：部分学校通讯录未回填 status，误拦会导致正常成员无法登录。
+	if info.Status == 2 || info.Status == 5 {
+		s.metrics.incFailure("resolve")
+		s.logger.Warn("account disabled",
+			append(logBase, "uid", uid, "account_status", info.Status, "elapsed_ms", time.Since(start).Milliseconds())...)
+		noStoreRedirect(w, r, s.cfg.FallbackURL)
+		return
+	}
+
+	// 第四步：用邮箱账号换取腾讯企业邮一次性免密登录链接
+	loginURL, err := getLoginURL(ctx, s.client, s.cfg, s.exmailToken, info.Mail)
+	if err != nil {
+		s.metrics.incFailure("get_login_url")
+		s.logger.Warn("get_login_url failed",
+			append(logBase, "uid", uid, "account_status", info.Status, "err", err, "elapsed_ms", time.Since(start).Milliseconds())...)
+		noStoreRedirect(w, r, s.cfg.FallbackURL)
+		return
+	}
+
+	// 第五步：302 跳转到邮箱（不记录 login_url，其含一次性凭据）
+	s.metrics.incSuccess(time.Since(start).Milliseconds())
+	s.logger.Info("sso success",
+		append(logBase, "uid", uid, "account_status", info.Status, "elapsed_ms", time.Since(start).Milliseconds())...)
+	noStoreRedirect(w, r, loginURL)
+}
+
+// noStoreRedirect 执行 302 跳转并禁止缓存。
+// 跳转目标可能含一次性 CAS ST 或 login_url，若被浏览器/代理缓存会导致重放失败。
+func noStoreRedirect(w http.ResponseWriter, r *http.Request, target string) {
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	w.Header().Set("Pragma", "no-cache")
+	http.Redirect(w, r, target, http.StatusFound)
+}
+
+// handleHealthz 供容器健康检查与本机探活使用。
+// 仅响应 GET / HEAD，其余方法返回 405。
+func (s *server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("ok"))
+}

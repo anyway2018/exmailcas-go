@@ -1,0 +1,38 @@
+services:
+  mailcas:
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-dev}
+        COMMIT: ${COMMIT:-none}
+    image: mailcas-go:latest
+    container_name: mailcas-go
+    restart: unless-stopped
+    # 端口映射：绑定 0.0.0.0:8080，外网可直接访问。
+    # 注意：写成 "127.0.0.1:8080:8080" 会导致外网报 ERR_CONNECTION_REFUSED。
+    # 生产建议前置 Nginx 做 HTTPS 终止与域名绑定，此时可将此映射改为仅回环或收紧安全组。
+    ports:
+      - "8080:8080"
+    env_file:
+      - .env
+    # 安全加固：只读根文件系统 + 丢弃全部 Linux capabilities + 禁止提权
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    healthcheck:
+      # 使用 wget（busybox 自带）而非 curl，避免额外安装依赖
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
