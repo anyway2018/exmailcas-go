@@ -1,5 +1,10 @@
 # 变更记录
 
+## v3.3.1 — 修正企业微信 `biz_mail` 读取限制说明与空字段诊断
+
+- **【排障】空字段报错不再武断归因于成员未设置**：`user/get` 返回 `errcode=0` 但 `biz_mail`/`email` 为空时，错误信息现在同时提示「成员未设置」与「自建应用创建于 2022-06-20 之后，企业微信不再通过该接口返回邮箱/企业邮箱等敏感字段」两种可能，并附官方文档链接；`48009` 的提示也补充了同一限制。新增 `TestWecomResolverEmptyMailFieldHint` 锁定该提示。
+- **【文档】纠正错误前提**：`.env.example`、`README.md`、`docs/00~04` 原先笼统宣称「用自建应用 secret 即可读 `biz_mail`」，现明确必须使用**创建于 2022-06-20 之前的自建应用**；2022-06-20 后新建的应用调用 `user/get` 会返回 `errcode=0` 但邮箱字段为空（成员资料页有企业邮箱也一样），换 secret 无法绕过。同步补充「应用过新」的排查步骤与验收用例，并说明无老应用时需改用 CAS 属性、LDAP 等其他映射来源。
+
 ## v3.3.0 — 一键部署 Nginx + Certbot 自动 HTTPS
 
 - **【新功能】内置可选 `tls` profile**：`docker-compose.yml` 新增 `nginx`（`nginx:1.27-alpine`）与 `certbot`（`certbot/certbot`）两个服务，仅在 `COMPOSE_PROFILES=tls` 时启动，默认不影响现有 8080 直连部署。mailcas 端口映射改为 `${MAILCAS_BIND_IP:-0.0.0.0}:8080:8080`，启用 HTTPS 时可收紧为回环、只由 nginx 经内网 `mailcas:8080` 反代。

@@ -106,6 +106,37 @@ func TestWecomResolverTokenRefresh(t *testing.T) {
 	}
 }
 
+// TestWecomResolverEmptyMailFieldHint 验证「errcode=0 但邮箱字段为空」的报错
+// 不再武断地归因于成员未设置，而是同时提示 2022-06-20 应用创建时间限制。
+// 典型场景：成员资料页显示有企业邮箱，但新自建应用调用 user/get 拿不到 biz_mail。
+func TestWecomResolverEmptyMailFieldHint(t *testing.T) {
+	apiBase := newWecomTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cgi-bin/gettoken":
+			_, _ = w.Write([]byte(`{"errcode":0,"access_token":"TOK","expires_in":7200}`))
+		case "/cgi-bin/user/get":
+			// 新自建应用的真实返回：errcode=0，但邮箱/企业邮箱字段缺失。
+			_, _ = w.Write([]byte(`{"errcode":0,"userid":"14010","name":"陈嘉伟","status":1}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	r := &wecomResolver{
+		client: newHTTPClient(5 * time.Second), cfg: testWecomConfig(), cache: &tokenCache{},
+		apiBase: apiBase, userIDTpl: "{uid}", mailField: "biz_mail",
+	}
+	_, err := r.Resolve(context.Background(), "14010")
+	if err == nil {
+		t.Fatal("邮箱字段为空时应返回错误")
+	}
+	for _, want := range []string{"biz_mail", "成员未设置", "2022-06-20", "user/get"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("空字段报错应包含关键词 %q，实际: %s", want, err)
+		}
+	}
+}
+
 func TestIsTokenExpired(t *testing.T) {
 	for _, code := range []int{40001, 40014, 42001} {
 		if !isTokenExpired(code) {
@@ -125,7 +156,7 @@ func TestIsTokenExpired(t *testing.T) {
 func TestWecomErrHint(t *testing.T) {
 	cases := map[int]string{
 		60020: "企业可信 IP",    // 出口 IP 白名单
-		48009: "自建应用",       // secret 权限不足
+		48009: "2022-06-20", // secret 权限不足，且需提醒新应用读不到 biz_mail
 		60111: "userid 不存在", // 成员不存在/不可见
 		40003: "userid",     // 无效 userid
 	}
