@@ -41,6 +41,9 @@ const (
 	errCodeMailNotProvisioned = "mail_not_provisioned"
 	// errCodeAuthFailed：企微授权过程失败（state 失效、身份不匹配等）。
 	errCodeAuthFailed = "auth_failed"
+	// errCodeMailLoginRejected：人员库中的邮箱在企业邮侧不可用（账号不存在/未授权）。
+	// 属数据问题，需校方修正 user.mail；程序无法自愈（回写只填空、不覆盖）。
+	errCodeMailLoginRejected = "mail_login_rejected"
 )
 
 // userFacingError 是可以直接展示给用户的业务错误。
@@ -165,6 +168,8 @@ func userFacingMessage(code string) string {
 		return "您的企业微信账号尚未开通企业邮箱。请联系信息化部门开通后重试。"
 	case errCodeAuthFailed:
 		return "企业微信授权未完成或已过期，请重新从企业微信工作台进入。"
+	case errCodeMailLoginRejected:
+		return "人员库中登记的邮箱在企业邮箱系统中不可用（可能尚未开通或已停用）。请联系信息化部门核实后重试。"
 	default:
 		return "登录过程中出现问题，请稍后重试或联系信息化部门。"
 	}

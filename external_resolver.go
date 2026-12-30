@@ -123,10 +123,29 @@ func (r *externalDBResolver) CompleteAuthorization(ctx context.Context, req *htt
 		return uid, MailInfo{}, newUserFacingError(
 			errCodeMailNotProvisioned, userFacingMessage(errCodeMailNotProvisioned), errBizMailEmpty)
 	}
-
-	// 校验必须在回写之前：非法值一旦写进校方生产库，清理成本远高于直接拒绝。
 	mail := normalizeMail(bizMail)
-	if err := r.validateMail(mail, 0); err != nil {
+
+	// ★ 回写前必须先读一次当前行，拿到 role 做交叉校验。
+	//
+	// 为什么不能在回写后或跳过：回写是写**校方生产库**，一旦把「学生 + 教师域邮箱」
+	// 这种串号值写进去，清理成本远高于当场拒绝（校方批量导入可能覆盖，也可能长期
+	// 留存成脏数据）。此前实现用 validateMail(mail, 0) 跳过 role 校验，
+	// 实测会把不合规组合写进库，且当次登录还能成功——本次修复即为堵这个洞。
+	//
+	// 同时这里也覆盖了「行不存在」与「状态已变更」两种时序：授权期间校方可能
+	// 删行或把该用户置为离职，此时绝不能回写。
+	pre, ok, err := r.store.Lookup(ctx, uid)
+	if err != nil {
+		return uid, MailInfo{}, err // 读库失败 → 兜底，不回写
+	}
+	if !ok {
+		return uid, MailInfo{}, newUserFacingError(errCodeUserNotFound, userFacingMessage(errCodeUserNotFound), nil)
+	}
+	if !r.statusAllowed(pre.Status) {
+		return uid, MailInfo{}, newUserFacingError(errCodeAccountInactive, userFacingMessage(errCodeAccountInactive), nil)
+	}
+	// 校验必须在回写之前：非法值一旦写进校方生产库，清理成本远高于直接拒绝。
+	if err := r.validateMail(mail, pre.Role); err != nil {
 		return uid, MailInfo{}, err
 	}
 
@@ -169,21 +188,43 @@ func (r *externalDBResolver) CompleteAuthorization(ctx context.Context, req *htt
 	return uid, MailInfo{Mail: mail, Status: 1}, nil
 }
 
-// InvalidateMapping 实现 authorizationResolver：目标侧登录失败后的分类自愈。
+// InvalidateMapping 实现 authorizationResolver：目标侧换登录链接失败后的处置。
 //
-// **只写侧表 sso_state**，绝不修改 user.mail / user.status——
-// user 表是门户生产数据，程序无权因一次登录失败就改动它。
+// ★ 与 wecom_oauth 的本质差异：**本模式不做「置失效 + 强制重扫」的自愈**。
+//
+// 根因（已实测复现）：本模式邮箱以校方 user.mail 为准，而回写**只填空、绝不覆盖**。
+// 当 mail 已有值且该值在企业邮侧不可用时，把 sso_state 置 0 强制重扫，
+// 重新取到的 biz_mail 写不进库（mail 非空），流程退回同一个坏值再次失败，
+// 于是用户**每次登录都要扫码、且必然失败**——死循环，且把一次数据错误
+// 放大成「全员反复扫码」的运维事故。
+//
+// 正确处置：
+//  1. 只累加侧表 fail_count 供运维定位（绝不改 sso_state、绝不碰 user 表）；
+//  2. 给用户可读错误（见 PresentLoginFailure），而不是默默兜底让其反复重试；
+//  3. 由校方修正 user.mail 后自然恢复。
 func (r *externalDBResolver) InvalidateMapping(ctx context.Context, uid string, loginErr error) bool {
 	if !isAccountClassExmailErr(loginErr) {
-		return false
+		return false // 瞬时错误：不记失败、不打扰用户
 	}
-	if err := r.store.Invalidate(ctx, strings.TrimSpace(uid)); err != nil {
+	if err := r.store.RecordFailure(ctx, strings.TrimSpace(uid)); err != nil {
 		if r.logger != nil {
-			r.logger.Warn("自愈失效授权状态写入失败", "uid", uid, "err", err)
+			r.logger.Warn("记录登录失败次数失败", "uid", uid, "err", err)
 		}
-		return false
 	}
-	return true
+	// 返回 false：告知主流程「没有下次重新授权」，避免日志误报自愈。
+	return false
+}
+
+// PresentLoginFailure 实现 loginFailurePresenter：把企业邮账号类错误转成用户可读提示。
+//
+// 为什么需要：校方库里的邮箱在企业邮侧不存在/未授权时，用户需要知道
+// 「是数据问题、该找信息化部门」，而不是被静默跳到邮箱登录页反复重试。
+// 瞬时错误（网络/限流/token）返回 nil，仍走兜底——用户无法处理，也不该暴露细节。
+func (r *externalDBResolver) PresentLoginFailure(loginErr error) error {
+	if !isAccountClassExmailErr(loginErr) {
+		return nil
+	}
+	return newUserFacingError(errCodeMailLoginRejected, userFacingMessage(errCodeMailLoginRejected), loginErr)
 }
 
 // MarkLoginSuccess 记录一次成功登录（仅在启用 EXT_TRACK_LAST_CHECK 时真正写库）。

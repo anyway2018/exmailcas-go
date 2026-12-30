@@ -178,7 +178,7 @@ func (s *server) finishLogin(w http.ResponseWriter, r *http.Request, uid string,
 	loginURL, err := s.exmail.getLoginURL(ctx, info.Mail)
 	if err != nil {
 		s.metrics.incFailure("get_login_url")
-		// 方案 C 自愈：仅账号类业务错误才失效映射（下次登录重新授权）；
+		// 自愈：仅账号类业务错误才失效映射（下次登录重新授权）；
 		// 网络抖动/限流/token 类错误不清映射，避免一次抖动放大成全员授权风暴。
 		if ar, ok := s.resolver.(authorizationResolver); ok && ar.InvalidateMapping(ctx, uid, err) {
 			s.logger.Warn("映射已自愈失效，下次登录将重新授权",
@@ -186,6 +186,15 @@ func (s *server) finishLogin(w http.ResponseWriter, r *http.Request, uid string,
 		}
 		s.logger.Warn("get_login_url failed",
 			append(logBase, "uid", uid, "account_status", info.Status, "err", err, "elapsed_ms", time.Since(start).Milliseconds())...)
+		// 来源层若判定为「用户可读的数据问题」（如人员库邮箱在企业邮侧不可用），
+		// 给出明确原因；否则仍兜底，不向用户暴露系统细节。
+		if p, ok := s.resolver.(loginFailurePresenter); ok {
+			if ufe, isUserFacing := asUserFacingError(p.PresentLoginFailure(err)); isUserFacing {
+				s.metrics.incFailure("user_error")
+				s.handleUserFacingError(w, r, ufe)
+				return
+			}
+		}
 		noStoreRedirect(w, r, s.cfg.FallbackURL)
 		return
 	}

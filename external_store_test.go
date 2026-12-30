@@ -29,6 +29,11 @@ type extFakeConn struct {
 	execErr  error
 	queryErr error
 
+	// skipAffected 前 N 次 Exec 不消耗 affected 队列。
+	// 启动期的写权限探测会先发 2 条 UPDATE，它们不关心影响行数，
+	// 若不跳过就会吃掉测试为「回写」预置的 affected 值。
+	skipAffected int
+
 	// queryResults 按调用顺序返回结果；耗尽后返回空结果集。
 	queryResults []extFakeResult
 	// affected 按调用顺序返回 RowsAffected；耗尽后默认 1。
@@ -60,6 +65,10 @@ func (c *extFakeConn) ExecContext(_ context.Context, q string, args []driver.Nam
 	c.execs = append(c.execs, extFakeExec{query: q, args: vals})
 	if c.execErr != nil {
 		return nil, c.execErr
+	}
+	if c.skipAffected > 0 {
+		c.skipAffected--
+		return driver.RowsAffected(0), nil
 	}
 	n := int64(1)
 	if len(c.affected) > 0 {
@@ -114,13 +123,18 @@ func (extFakeDriver) Open(string) (driver.Conn, error) { return extFakeFactory()
 
 func init() { sql.Register("mailcas_fake_extdb", extFakeDriver{}) }
 
-// newFakeExtStore 构造假存储。probeSchema 会消耗 2 次查询（user 表 + 侧表），
-// 因此 queryResults 的前两项预留给探测。
+// startupWriteProbes 是启动期写权限探测发出的 UPDATE 条数（user 表 + 侧表各 1 条）。
+// 探测命中 0 行、不改数据，但会占用假驱动的 affected 队列，需在夹具里跳过。
+const startupWriteProbes = 2
+
+// newFakeExtStore 构造假存储。probeSchema 会消耗 2 次查询（user 表 + 侧表）
+// 与 startupWriteProbes 次 Exec，因此 queryResults 的前两项预留给读探测。
 func newFakeExtStore(t *testing.T, conn *extFakeConn, extra ...extFakeResult) *mysqlExternalStore {
 	t.Helper()
 	extFakeFactory = func() *extFakeConn { return conn }
 	// 探测查询不关心结果，给空结果集即可
 	conn.queryResults = append([]extFakeResult{{}, {}}, extra...)
+	conn.skipAffected = startupWriteProbes
 	s, err := newExternalStoreWithDriver("mailcas_fake_extdb", &Config{
 		ExtDBDSN:           "fake-dsn",
 		ExtUserTable:       "user",
@@ -139,6 +153,58 @@ var lookupCols = []string{"uid", "mail", "status", "role", "sso_state"}
 // ----------------------------------------------------------------------------
 // 启动探测：不执行任何 DDL
 // ----------------------------------------------------------------------------
+
+// TestExtStoreProbeWritePermFailsFast 验证只授 SELECT（缺 UPDATE）时拒绝启动。
+//
+// 为什么必须探测：缺写权限时服务能正常启动，但**每一个 mail 为空的用户**扫码后
+// 回写都会失败并兜底，表现为「个别人一直进不去邮箱」，日志只有一句
+// 「回写中间库邮箱失败」，运维极难定位。
+func TestExtStoreProbeWritePermFailsFast(t *testing.T) {
+	extFakeFactory = func() *extFakeConn {
+		return &extFakeConn{
+			// 读探测通过、写探测报 1142（与 MySQL 缺 UPDATE 权限的真实表现一致）
+			execErr: errors.New("Error 1142: UPDATE command denied to user 'mailcas'@'10.0.0.8' for table 'user'"),
+		}
+	}
+	_, err := newExternalStoreWithDriver("mailcas_fake_extdb", &Config{
+		ExtDBDSN:           "fake-dsn",
+		ExtUserTable:       "user",
+		ExtSSOTable:        "exmail_sso",
+		ExtAllowedStatuses: []int{1},
+	})
+	if err == nil {
+		t.Fatal("缺 UPDATE 权限应拒绝启动（fail fast）")
+	}
+	if !strings.Contains(err.Error(), "UPDATE") {
+		t.Fatalf("错误信息应指明是写权限问题，实际: %v", err)
+	}
+}
+
+// TestExtStoreProbeNeverMutatesData 验证写权限探测**绝不改动任何数据**：
+// 两条 UPDATE 都用不可能存在的 uid 且赋原值，命中 0 行。
+func TestExtStoreProbeNeverMutatesData(t *testing.T) {
+	conn := &extFakeConn{}
+	s := newFakeExtStore(t, conn)
+	defer s.Close()
+
+	if len(conn.execs) != startupWriteProbes {
+		t.Fatalf("启动探测应恰好发出 %d 条写探测，实际 %d", startupWriteProbes, len(conn.execs))
+	}
+	for _, e := range conn.execs {
+		upper := strings.ToUpper(e.query)
+		if !strings.HasPrefix(upper, "UPDATE") {
+			t.Fatalf("写探测只能是 UPDATE（不得 INSERT/DELETE）: %s", e.query)
+		}
+		// 必须赋原值：SET x = x，不产生任何实际改动
+		if !strings.Contains(e.query, "= `mail`") && !strings.Contains(e.query, "= `updated_at`") {
+			t.Fatalf("写探测必须赋原值（不得写入新数据）: %s", e.query)
+		}
+		// uid 必须是探测专用值，绝不能是真实学工号
+		if len(e.args) != 1 || e.args[0] != "__mailcas_startup_probe__" {
+			t.Fatalf("写探测必须用专用占位 uid，实际: %v", e.args)
+		}
+	}
+}
 
 // TestExtStoreNeverRunsDDL 验证外部库模式**绝不执行任何 DDL**。
 // 校方表由门户维护，程序建表/改表会污染生产库，且账号通常也没有该权限。
@@ -386,6 +452,7 @@ func TestExtWriteBackMultipleStatuses(t *testing.T) {
 	conn := &extFakeConn{}
 	extFakeFactory = func() *extFakeConn { return conn }
 	conn.queryResults = []extFakeResult{{}, {}}
+	conn.skipAffected = startupWriteProbes
 	s, err := newExternalStoreWithDriver("mailcas_fake_extdb", &Config{
 		ExtDBDSN:           "fake-dsn",
 		ExtUserTable:       "user",
@@ -400,8 +467,10 @@ func TestExtWriteBackMultipleStatuses(t *testing.T) {
 	if _, err := s.WriteBackMail(context.Background(), "24548", "shi@nfu.edu.cn"); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(conn.execs[0].query, "`status` IN (1,4)") {
-		t.Fatalf("多状态白名单拼装不符: %s", conn.execs[0].query)
+	// 取最后一条：前 startupWriteProbes 条是启动期写权限探测。
+	e := conn.execs[len(conn.execs)-1]
+	if !strings.Contains(e.query, "`status` IN (1,4)") {
+		t.Fatalf("多状态白名单拼装不符: %s", e.query)
 	}
 }
 
@@ -422,34 +491,37 @@ func TestExtWriteBackErrorWrapped(t *testing.T) {
 // 侧表：自愈只写侧表，绝不动 user 表
 // ----------------------------------------------------------------------------
 
-// TestExtInvalidateOnlyTouchesSideTable 验证失效只写侧表，绝不修改 user 表。
-// user 表是门户生产数据，程序无权因一次登录失败就改动它。
-func TestExtInvalidateOnlyTouchesSideTable(t *testing.T) {
+// TestExtRecordFailureNeverInvalidates 验证记录失败只写侧表、只累加 fail_count，
+// **绝不把 sso_state 置 0**——本模式置失效会形成「每次登录都扫码且必然失败」的死循环。
+func TestExtRecordFailureNeverInvalidates(t *testing.T) {
 	conn := &extFakeConn{}
 	s := newFakeExtStore(t, conn)
 	defer s.Close()
 
-	if err := s.Invalidate(context.Background(), "24548"); err != nil {
+	if err := s.RecordFailure(context.Background(), "24548"); err != nil {
 		t.Fatal(err)
 	}
 	e := conn.execs[len(conn.execs)-1]
 
 	if !strings.Contains(e.query, "`exmail_sso`") {
-		t.Fatalf("失效必须写侧表: %s", e.query)
+		t.Fatalf("记录失败必须写侧表: %s", e.query)
 	}
 	if strings.Contains(e.query, "`user`") {
-		t.Fatalf("失效绝不得触碰 user 表: %s", e.query)
+		t.Fatalf("绝不得触碰 user 表: %s", e.query)
 	}
-	if !strings.Contains(e.query, "`sso_state` = 0") {
-		t.Fatalf("应把 sso_state 置 0: %s", e.query)
+	// 核心断言：UPDATE 分支不得改 sso_state，插入分支也不得写 0。
+	if strings.Contains(e.query, "`sso_state` = 0") {
+		t.Fatalf("本模式绝不得置 sso_state=0（会导致死循环重扫）: %s", e.query)
 	}
-	// 必须用 INSERT ... ON DUPLICATE KEY UPDATE：校方导入的用户侧表无行，
-	// 纯 UPDATE 会静默影响 0 行、自愈彻底失效。
 	if !strings.Contains(e.query, "ON DUPLICATE KEY UPDATE") {
 		t.Fatalf("必须用 upsert（侧表可能无此行）: %s", e.query)
 	}
 	if !strings.Contains(e.query, "`fail_count` = `fail_count` + 1") {
 		t.Fatalf("应累加失败计数供运维排查: %s", e.query)
+	}
+	// 插入新行时 sso_state 必须是 1（有效），否则新用户会被无意义地推去扫码。
+	if !strings.Contains(e.query, "VALUES (?, 1,") {
+		t.Fatalf("插入侧表行时 sso_state 必须为 1（有效）: %s", e.query)
 	}
 }
 
@@ -496,6 +568,7 @@ func TestExtMarkLoginSuccessWhenEnabled(t *testing.T) {
 	conn := &extFakeConn{}
 	extFakeFactory = func() *extFakeConn { return conn }
 	conn.queryResults = []extFakeResult{{}, {}}
+	conn.skipAffected = startupWriteProbes
 	s, err := newExternalStoreWithDriver("mailcas_fake_extdb", &Config{
 		ExtDBDSN:           "fake-dsn",
 		ExtUserTable:       "user",
@@ -529,6 +602,7 @@ func TestExtCustomTableNames(t *testing.T) {
 	conn := &extFakeConn{}
 	extFakeFactory = func() *extFakeConn { return conn }
 	conn.queryResults = []extFakeResult{{}, {}}
+	conn.skipAffected = startupWriteProbes
 	s, err := newExternalStoreWithDriver("mailcas_fake_extdb", &Config{
 		ExtDBDSN:           "fake-dsn",
 		ExtUserTable:       "portal_user",

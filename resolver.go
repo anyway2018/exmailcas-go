@@ -23,6 +23,18 @@ type MailResolver interface {
 	Resolve(ctx context.Context, identity string) (MailInfo, error)
 }
 
+// loginFailurePresenter 是 MailResolver 的**可选**扩展接口：
+// 把「换取企业邮登录链接失败」转换为用户可读的业务错误。
+//
+// 为什么需要：默认实现对所有失败一律 302 到 FALLBACK_URL，用户只看到邮箱登录页、
+// 只能反复重试。但「人员库里的邮箱在企业邮侧不存在」属确定性数据问题，
+// 用户需要知道该找信息化部门，而不是无限重试。
+//
+// 返回 nil 表示「不打扰用户」，仍走兜底（网络抖动、限流等用户无法处理的情况）。
+type loginFailurePresenter interface {
+	PresentLoginFailure(loginErr error) error
+}
+
 // newMailResolver 按配置选择映射实现。
 // store 仅 wecom_oauth 模式需要、extStore 仅 external_db 模式需要
 // （均由 newServer 先行初始化并持有，供优雅关闭）；其他模式传 nil。

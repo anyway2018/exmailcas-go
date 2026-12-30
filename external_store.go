@@ -46,9 +46,14 @@ type externalStore interface {
 	WriteBackMail(ctx context.Context, uid, mail string) (bool, error)
 	// MarkAuthorized 在侧表登记一次成功授权（sso_state 置 1，fail_count 归零）。
 	MarkAuthorized(ctx context.Context, uid string) error
-	// Invalidate 在侧表标记失效（sso_state 置 0，fail_count+1），下次登录强制重新扫码。
-	// 只写侧表，绝不修改 user 表任何列。
-	Invalidate(ctx context.Context, uid string) error
+	// RecordFailure 在侧表累加一次换登录链接失败（fail_count+1），**不改变 sso_state**。
+	//
+	// ★ 为什么不再提供「置 sso_state=0 强制重扫」：
+	// 本模式邮箱以校方 user.mail 为准，而回写**只填空、绝不覆盖**。因此当 mail 已有值
+	// 且该值在企业邮侧不可用时，重新扫码取到的 biz_mail 写不进去，流程会退回同一个坏值
+	// 再失败一次——形成「每次登录都要扫码、且必然失败」的死循环。
+	// 正确处置是记录失败供运维定位，由校方修正 user.mail。
+	RecordFailure(ctx context.Context, uid string) error
 	// MarkLoginSuccess 更新侧表 last_check（仅在启用跟踪时调用，避免每次登录都写库）。
 	MarkLoginSuccess(ctx context.Context, uid string) error
 	Ping(ctx context.Context) error
@@ -60,11 +65,11 @@ type mysqlExternalStore struct {
 	db          *sql.DB
 	trackChecks bool // 是否在每次成功登录后更新 last_check
 
-	lookupSQL     string
-	writeSQL      string
-	authorizeSQL  string
-	invalidateSQL string
-	lastCheckSQL  string
+	lookupSQL        string
+	writeSQL         string
+	authorizeSQL     string
+	recordFailureSQL string
+	lastCheckSQL     string
 }
 
 // newMySQLExternalStore 打开连接池并校验表结构（不建表）。
@@ -140,26 +145,43 @@ func (s *mysqlExternalStore) buildSQL(cfg *Config) {
 			"ON DUPLICATE KEY UPDATE `sso_state` = 1, `updated_at` = NOW(), `last_check` = NOW(), `fail_count` = 0",
 		sso)
 
-	// 失效用 INSERT ... ON DUPLICATE KEY UPDATE 而非纯 UPDATE：
-	// 校方批量导入的用户在侧表没有行，纯 UPDATE 会静默影响 0 行、自愈彻底失效。
-	s.invalidateSQL = fmt.Sprintf(
+	// 换登录链接失败只累加 fail_count，**绝不改 sso_state**。
+	//
+	// 用 INSERT ... ON DUPLICATE KEY UPDATE 而非纯 UPDATE：校方批量导入的用户
+	// 在侧表没有行，纯 UPDATE 会静默影响 0 行、失败计数永远停在 0，运维查不出问题。
+	//
+	// 插入时 sso_state 显式给 1（有效）：本模式不再有「自动置失效」的语义，
+	// 默认值必须是有效，否则新用户会被无意义地推去扫码。
+	s.recordFailureSQL = fmt.Sprintf(
 		"INSERT INTO %s (`uid`, `sso_state`, `updated_at`, `fail_count`) "+
-			"VALUES (?, 0, NOW(), 1) "+
-			"ON DUPLICATE KEY UPDATE `sso_state` = 0, `updated_at` = NOW(), `fail_count` = `fail_count` + 1",
+			"VALUES (?, 1, NOW(), 1) "+
+			"ON DUPLICATE KEY UPDATE `updated_at` = NOW(), `fail_count` = `fail_count` + 1",
 		sso)
 
 	s.lastCheckSQL = fmt.Sprintf(
 		"UPDATE %s SET `last_check` = NOW() WHERE `uid` = ?", sso)
 }
 
-// probeSchema 校验两张表的必需列存在且账号具备 SELECT 权限。
+// probeSchema 校验两张表的必需列存在，且账号具备**读与写**所需权限。
 //
-// 刻意用 LIMIT 1 的真实列查询而非 information_schema：
+// 读探测刻意用 LIMIT 1 的真实列查询而非 information_schema：
 // 后者只证明「表存在」，不证明「账号能读这些列」——列级授权场景下两者结论可能不同。
+//
+// 写探测为什么必要：只授 SELECT 时服务能正常启动，但**每一个 mail 为空的用户**
+// 扫码后回写都会失败并兜底，表现为「个别人一直进不去邮箱」，日志只有一句
+// 「回写中间库邮箱失败」，运维极难定位。把必然故障提前到启动阶段 fail fast。
+//
+// 写探测的安全性：两条 UPDATE 都用**不可能存在的 uid** 且赋原值（`mail` = `mail`），
+// 命中 0 行、不改动任何数据。MySQL 在解析阶段就做权限校验，
+// 因此缺 UPDATE 权限会立即报 1142，而不会因为「0 行」而漏判。
+//
+// 刻意**不探测侧表 INSERT**：那需要真实插入再回滚，会在门户库留下 binlog 与锁开销，
+// 代价高于收益。侧表 INSERT 权限由 docs/05 的验证 SQL 交校方自行确认。
 func (s *mysqlExternalStore) probeSchema(ctx context.Context, cfg *Config) error {
 	user := "`" + cfg.ExtUserTable + "`"
 	sso := "`" + cfg.ExtSSOTable + "`"
-	probes := []struct {
+
+	readProbes := []struct {
 		what string
 		sql  string
 	}{
@@ -168,13 +190,30 @@ func (s *mysqlExternalStore) probeSchema(ctx context.Context, cfg *Config) error
 		{fmt.Sprintf("SSO 侧表 %s（需可读 uid/sso_state 两列）", cfg.ExtSSOTable),
 			fmt.Sprintf("SELECT `uid`, `sso_state` FROM %s LIMIT 1", sso)},
 	}
-	for _, p := range probes {
+	for _, p := range readProbes {
 		rows, err := s.db.QueryContext(ctx, p.sql)
 		if err != nil {
 			return fmt.Errorf("%s 不可用: %w（请确认表已创建且账号已获授权）", p.what, err)
 		}
 		// 必须关闭 rows 归还连接；探测本身不关心数据内容。
 		_ = rows.Close()
+	}
+
+	// 写探测：uid 取一个不可能存在的值，赋原值，命中 0 行不改数据。
+	const probeUID = "__mailcas_startup_probe__"
+	writeProbes := []struct {
+		what string
+		sql  string
+	}{
+		{fmt.Sprintf("中间库 %s 表（需可写 mail 列）", cfg.ExtUserTable),
+			fmt.Sprintf("UPDATE %s SET `mail` = `mail` WHERE `uid` = ?", user)},
+		{fmt.Sprintf("SSO 侧表 %s（需可写 updated_at/fail_count 列）", cfg.ExtSSOTable),
+			fmt.Sprintf("UPDATE %s SET `updated_at` = `updated_at` WHERE `uid` = ?", sso)},
+	}
+	for _, p := range writeProbes {
+		if _, err := s.db.ExecContext(ctx, p.sql, probeUID); err != nil {
+			return fmt.Errorf("%s 不可用: %w（请确认账号已获 UPDATE 授权，见 docs/05-中间库接入.md）", p.what, err)
+		}
 	}
 	return nil
 }
@@ -237,10 +276,10 @@ func (s *mysqlExternalStore) MarkAuthorized(ctx context.Context, uid string) err
 	return nil
 }
 
-// Invalidate 在侧表标记失效，只写侧表，绝不触碰 user 表。
-func (s *mysqlExternalStore) Invalidate(ctx context.Context, uid string) error {
-	if _, err := s.db.ExecContext(ctx, s.invalidateSQL, uid); err != nil {
-		return fmt.Errorf("失效授权状态失败: %w", err)
+// RecordFailure 在侧表累加一次换登录链接失败，只写侧表，绝不触碰 user 表。
+func (s *mysqlExternalStore) RecordFailure(ctx context.Context, uid string) error {
+	if _, err := s.db.ExecContext(ctx, s.recordFailureSQL, uid); err != nil {
+		return fmt.Errorf("记录登录失败次数失败: %w", err)
 	}
 	return nil
 }

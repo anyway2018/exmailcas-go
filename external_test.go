@@ -29,7 +29,7 @@ type memExternalStore struct {
 	failWrite    bool
 	failMarkAuth bool
 	writes       []string // 记录实际发生的回写，用于断言「未覆盖校方值」
-	invalidated  []string
+	failures     []string // 记录 RecordFailure 调用（不得改 sso_state）
 	markAuthed   []string
 	lastChecks   []string
 }
@@ -101,11 +101,15 @@ func (s *memExternalStore) MarkAuthorized(_ context.Context, uid string) error {
 	return nil
 }
 
-func (s *memExternalStore) Invalidate(_ context.Context, uid string) error {
+// RecordFailure 模拟侧表累加失败计数：只记次数，**绝不把 sso_state 置 0**。
+// 若侧表无此行则插入 sso_state=1（有效），与真实 SQL 行为一致。
+func (s *memExternalStore) RecordFailure(_ context.Context, uid string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.sideRows[uid] = 0
-	s.invalidated = append(s.invalidated, uid)
+	if _, has := s.sideRows[uid]; !has {
+		s.sideRows[uid] = 1
+	}
+	s.failures = append(s.failures, uid)
 	return nil
 }
 
@@ -590,6 +594,109 @@ func TestExternalAuthSchoolClearedMail(t *testing.T) {
 	}
 }
 
+// TestExternalAuthRoleCrossCheckBeforeWriteBack 验证**回写路径**同样做身份-域名交叉校验。
+//
+// 修复前：CompleteAuthorization 用 validateMail(mail, 0) 跳过 role 校验，
+// 实测会把「学生 + 教师域邮箱」写进校方生产库，且当次登录还能成功——
+// 写进去的是脏数据，清理成本远高于当场拒绝。
+func TestExternalAuthRoleCrossCheckBeforeWriteBack(t *testing.T) {
+	mock := newOAuthMock(t, oauthMockOpts{bizMail: "teacher@nfu.edu.cn"}) // 教师域
+	defer mock.Close()
+	cfg := newExternalTestConfig(mock.URL)
+	cfg.ExtRoleDomainMap = map[int][]string{1: {"stu.nfu.edu.cn"}, 2: {"nfu.edu.cn"}}
+	store := newMemExternalStore()
+	store.addUser("24548", "", 1, 1) // role=1 学生，mail 空 → 会走扫码回写
+	srv := newExternalTestServer(cfg, store)
+
+	loc := callLogin(t, srv, "/login?ticket=ST-OK")
+	state := stateFromAuthURL(t, loc)
+	code, _ := callCallback(t, srv, "/wecom/callback?code=C1&state="+state)
+
+	if code != http.StatusForbidden {
+		t.Fatalf("学生取到教师域邮箱应拒绝（403），实际 %d", code)
+	}
+	if len(store.writes) != 0 {
+		t.Fatalf("绝不得把不合规组合写进校方生产库，实际写入: %+v", store.writes)
+	}
+	u, _, _ := store.Lookup(context.Background(), "24548")
+	if u.Mail != "" {
+		t.Fatalf("校方库被污染：mail=%q", u.Mail)
+	}
+}
+
+// TestExternalAuthRoleCrossCheckAllowsMatch 验证回写路径在身份-域名匹配时正常放行。
+func TestExternalAuthRoleCrossCheckAllowsMatch(t *testing.T) {
+	mock := newOAuthMock(t, oauthMockOpts{bizMail: "stu1@stu.nfu.edu.cn"})
+	defer mock.Close()
+	cfg := newExternalTestConfig(mock.URL)
+	cfg.ExtRoleDomainMap = map[int][]string{1: {"stu.nfu.edu.cn"}, 2: {"nfu.edu.cn"}}
+	store := newMemExternalStore()
+	store.addUser("24548", "", 1, 1) // 学生 + 学生域
+	srv := newExternalTestServer(cfg, store)
+
+	loc := callLogin(t, srv, "/login?ticket=ST-OK")
+	state := stateFromAuthURL(t, loc)
+	code, loc2 := callCallback(t, srv, "/wecom/callback?code=C1&state="+state)
+
+	if code != http.StatusFound || loc2 != "https://exmail.example.edu.cn/sso?code=ONCE" {
+		t.Fatalf("匹配时应回写并进邮箱，实际 %d %s", code, loc2)
+	}
+	if len(store.writes) != 1 || store.writes[0] != "24548=stu1@stu.nfu.edu.cn" {
+		t.Fatalf("应回写邮箱，实际: %+v", store.writes)
+	}
+}
+
+// TestExternalAuthRowVanishedDuringAuth 验证授权期间校方删除了该行时，
+// 回写前即拦截报错，绝不 INSERT 新行。
+func TestExternalAuthRowVanishedDuringAuth(t *testing.T) {
+	mock := newOAuthMock(t, oauthMockOpts{bizMail: "shi@nfu.edu.cn"})
+	defer mock.Close()
+	cfg := newExternalTestConfig(mock.URL)
+	store := newMemExternalStore()
+	store.addUser("24548", "", 1, 2)
+	srv := newExternalTestServer(cfg, store)
+
+	loc := callLogin(t, srv, "/login?ticket=ST-OK")
+	state := stateFromAuthURL(t, loc)
+
+	// 校方在回调期间删除了该行
+	store.mu.Lock()
+	delete(store.users, "24548")
+	store.mu.Unlock()
+
+	code, _ := callCallback(t, srv, "/wecom/callback?code=C1&state="+state)
+	if code != http.StatusForbidden {
+		t.Fatalf("行已消失应报错（403），实际 %d", code)
+	}
+	if len(store.writes) != 0 {
+		t.Fatalf("绝不得回写或插入，实际: %+v", store.writes)
+	}
+}
+
+// TestExternalAuthStatusChangedDuringAuth 验证授权期间该用户被置为离职时，
+// 回写前即拦截，不写校方库。
+func TestExternalAuthStatusChangedDuringAuth(t *testing.T) {
+	mock := newOAuthMock(t, oauthMockOpts{bizMail: "shi@nfu.edu.cn"})
+	defer mock.Close()
+	cfg := newExternalTestConfig(mock.URL)
+	store := newMemExternalStore()
+	store.addUser("24548", "", 1, 2)
+	srv := newExternalTestServer(cfg, store)
+
+	loc := callLogin(t, srv, "/login?ticket=ST-OK")
+	state := stateFromAuthURL(t, loc)
+
+	store.addUser("24548", "", 2, 2) // 校方置为离职
+
+	code, _ := callCallback(t, srv, "/wecom/callback?code=C1&state="+state)
+	if code != http.StatusForbidden {
+		t.Fatalf("状态已变更应报错（403），实际 %d", code)
+	}
+	if len(store.writes) != 0 {
+		t.Fatalf("离职用户不得回写，实际: %+v", store.writes)
+	}
+}
+
 // TestExternalAuthIdentityMismatchNoWrite 验证企微身份与 CAS 账号不匹配时拒绝且不落库。
 func TestExternalAuthIdentityMismatchNoWrite(t *testing.T) {
 	mock := newOAuthMock(t, oauthMockOpts{userid: "99999", bizMail: "other@nfu.edu.cn"})
@@ -669,40 +776,60 @@ func TestExternalDBFailureDoesNotForceAuth(t *testing.T) {
 }
 
 // ----------------------------------------------------------------------------
-// 自愈：只写侧表，绝不动 user 表
+// 换登录链接失败：只记失败、给可读报错，绝不置失效（否则死循环）
 // ----------------------------------------------------------------------------
 
-// TestExternalSelfHealOnlyTouchesSideTable 验证账号类错误触发自愈时，
-// 只写侧表 sso_state，绝不修改 user.mail / user.status。
-func TestExternalSelfHealOnlyTouchesSideTable(t *testing.T) {
-	mock := newOAuthMock(t, oauthMockOpts{loginErr: 40003})
+// TestExternalLoginRejectedNoSelfHealLoop 验证「校方库里的邮箱在企业邮侧不可用」时：
+//  1. 给用户可读错误页，而不是静默兜底；
+//  2. 只累加 fail_count，**绝不把 sso_state 置 0**；
+//  3. **绝不形成「每次登录都要扫码且必然失败」的死循环**（这是本次修复的核心）。
+//
+// 死循环根因：回写只填空不覆盖，重扫取到的 biz_mail 写不进库，
+// 流程会退回同一个坏值再次失败，sso_state 再次被置 0……无限循环。
+func TestExternalLoginRejectedNoSelfHealLoop(t *testing.T) {
+	mock := newOAuthMock(t, oauthMockOpts{bizMail: "good@nfu.edu.cn", loginErr: 40003})
 	defer mock.Close()
 	cfg := newExternalTestConfig(mock.URL)
 	store := newMemExternalStore()
-	store.addUser("24548", "shi@nfu.edu.cn", 1, 2)
+	store.addUser("24548", "bad@nfu.edu.cn", 1, 2) // 校方库里的坏邮箱
 	srv := newExternalTestServer(cfg, store)
 
-	loc := callLogin(t, srv, "/login?ticket=ST-OK")
-	if loc != cfg.FallbackURL {
-		t.Fatalf("get_login_url 失败应兜底，实际 %s", loc)
+	rec := httptest.NewRecorder()
+	srv.handleLogin(rec, httptest.NewRequest(http.MethodGet, "/login?ticket=ST-OK", nil))
+
+	// ① 用户看到可读原因，而非被静默跳到邮箱登录页反复重试
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("账号类错误应渲染可读错误页（403），实际 %d", rec.Code)
 	}
-	if len(store.invalidated) != 1 || store.invalidated[0] != "24548" {
-		t.Fatalf("账号类错误应失效侧表状态: %+v", store.invalidated)
+	if !strings.Contains(rec.Body.String(), errCodeMailLoginRejected) {
+		t.Fatalf("应含错误码 %s，实际: %s", errCodeMailLoginRejected, rec.Body.String())
+	}
+	// ② 只记失败，不置失效
+	if len(store.failures) != 1 || store.failures[0] != "24548" {
+		t.Fatalf("应记录一次失败供运维排查: %+v", store.failures)
 	}
 	u, _, _ := store.Lookup(context.Background(), "24548")
-	if u.Mail != "shi@nfu.edu.cn" || u.Status != 1 {
-		t.Fatalf("自愈绝不得修改 user 表，实际 mail=%s status=%d", u.Mail, u.Status)
+	if u.SSOState != 1 {
+		t.Fatalf("绝不得把 sso_state 置 0（会导致死循环重扫），实际 %d", u.SSOState)
+	}
+	// ③ 绝不得修改 user 表
+	if u.Mail != "bad@nfu.edu.cn" || u.Status != 1 {
+		t.Fatalf("绝不得修改 user 表，实际 mail=%s status=%d", u.Mail, u.Status)
 	}
 
-	// 下次登录：侧表已失效 → 重新扫码
-	loc = callLogin(t, srv, "/login?ticket=ST-OK")
-	if !strings.Contains(loc, "/connect/oauth2/authorize") {
-		t.Fatalf("自愈后应重新授权，实际 %s", loc)
+	// ④ 关键：连续多次登录都不得跳授权页（死循环已消除）
+	for i := 0; i < 3; i++ {
+		rec := httptest.NewRecorder()
+		srv.handleLogin(rec, httptest.NewRequest(http.MethodGet, "/login?ticket=ST-OK", nil))
+		if loc := rec.Header().Get("Location"); strings.Contains(loc, "authorize") {
+			t.Fatalf("第 %d 次登录不得跳授权页（死循环），实际 %s", i+2, loc)
+		}
 	}
 }
 
-// TestExternalSelfHealTransientNotCleared 验证瞬时错误不清状态（避免授权风暴）。
-func TestExternalSelfHealTransientNotCleared(t *testing.T) {
+// TestExternalLoginRejectedTransientStillFallback 验证瞬时错误（网络/限流/token）
+// 既不记失败也不打扰用户，仍走兜底——避免一次抖动放大成全员告警。
+func TestExternalLoginRejectedTransientStillFallback(t *testing.T) {
 	for _, errcode := range []int{-1, 45009, 60011, 60020, 42001} {
 		t.Run(strings.Join([]string{"errcode", http.StatusText(errcode)}, "_"), func(t *testing.T) {
 			mock := newOAuthMock(t, oauthMockOpts{loginErr: errcode})
@@ -712,9 +839,12 @@ func TestExternalSelfHealTransientNotCleared(t *testing.T) {
 			store.addUser("24548", "shi@nfu.edu.cn", 1, 2)
 			srv := newExternalTestServer(cfg, store)
 
-			callLogin(t, srv, "/login?ticket=ST-OK")
-			if len(store.invalidated) != 0 {
-				t.Fatalf("瞬时错误 errcode=%d 不得失效状态: %+v", errcode, store.invalidated)
+			loc := callLogin(t, srv, "/login?ticket=ST-OK")
+			if loc != cfg.FallbackURL {
+				t.Fatalf("瞬时错误 errcode=%d 应兜底，实际 %s", errcode, loc)
+			}
+			if len(store.failures) != 0 {
+				t.Fatalf("瞬时错误 errcode=%d 不得记失败: %+v", errcode, store.failures)
 			}
 		})
 	}
