@@ -1,5 +1,14 @@
 # 变更记录
 
+## v3.5.1 — 交付前阻断项修复：DSN 强制 parseTime、就绪探测、配置模板补全
+
+- **【阻断修复】`MYSQL_DSN` 强制 `parseTime=true`**：`loadConfig` 现用 MySQL 驱动自身解析 DSN，格式非法或未开启 `parseTime` 一律拒绝启动（fail fast）。背景：映射表 `updated_at` 是 DATETIME，驱动默认返回字节流，`Lookup` 扫描进 `time.Time` 必然报错，会导致**所有登录失败并兜底**，而日志只有一句「查询邮箱映射失败」，运维几乎无法定位。错误信息不回显 DSN（含密码）。同时记录 DSN 的 `loc`，在启用 `WXWORK_MAPPING_TTL_DAYS>0` 时输出时区一致性告警。
+- **【新增】`/readyz` 就绪探测**：`wecom_oauth` 模式下真实 Ping 映射库，不可用返回 `503 not ready`；`/healthz` 保持纯存活语义（外部库故障不重启容器）。探测使用独立 ctx（`context.WithoutCancel`），客户端断开不会取消探测；响应体不含任何连接信息。此前 `mappingStore.Ping` 已实现但无人调用，「容器健康但全员兜底」的隐性故障无法被发现。
+- **【阻断修复】配置模板与 compose 对齐**：`.env.example` 补 `COMPOSE_PROFILES` / `MYSQL_PASSWORD` / `MYSQL_ROOT_PASSWORD`（内置 MySQL 用）与 `MAILCAS_BIND_IP` 说明；`docker-compose.yml` 把两个密码的 `:?` 改为 `:-`——compose 解析整份文件时即做变量插值，`:?` 会让未启用 mysql profile 的默认部署也被拦住；缺失保护改为「mysql 镜像拒绝空密码启动 + `make check-env` 在启用 profile 时强制校验」。
+- **【自检】`make check-env` 增两项**：`MYSQL_DSN` 必须含 `parseTime=true`；`COMPOSE_PROFILES` 含 `mysql` 时必须配置两个密码且不得为占位符。
+- **【文档】** docs/00 DSN 校验与内建端点（含 `/readyz`）、docs/02 就绪验证与离线构建说明（原文「纯标准库、无需 go mod download」已失实，现已存在 MySQL 驱动依赖）、docs/03 C6 与新增就绪探测用例、docs/04 就绪检查、README 端点说明同步更新。
+- **【测试】** 新增 `readyz_test.go`（无映射库/Ping 成功/Ping 失败不泄露连接信息/客户端取消仍探测/405）、`TestLoadConfigDSNParseTimeRequired`（含密码不泄露）；`TestLoadConfigReservedPath` 覆盖 `/readyz` 与回调路由冲突；`TestLoadConfigInvalidValues` 增 3 个 DSN 用例。
+
 ## v3.5.0 — 事实修正：敏感字段一律需成员授权（含存量应用），默认来源切换为 wecom_oauth
 
 - **【事实修正】「2022-06-20 前的老应用可直读敏感字段」表述全部纠正**：早期官方公告曾豁免 2022-06-20 之前创建的存量自建应用（可继续通过通讯录 `user/get` 直读 `biz_mail`/`email`），但**实测（2026-12）存量应用同样取不到**，与官方社区现行答复一致（敏感信息需走 OAuth2 授权链接）。现口径：**邮箱/企业邮箱等敏感字段一律需成员 OAuth2 授权（方案 C），与应用创建时间无关**。代码注释、空字段诊断、`48009` 提示、`.env.example`、README、docs/00~04 中所有「须用老应用/老应用可直读」的失实表述已同步修正。

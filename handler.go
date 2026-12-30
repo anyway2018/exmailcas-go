@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -61,6 +62,11 @@ func newServer(cfg *Config, logger *slog.Logger) (*server, error) {
 	if cfg.MailResolver == "wecom_oauth" && len(cfg.WecomMailAllowDomains) == 0 {
 		logger.Warn("未配置 WXWORK_MAIL_ALLOW_DOMAINS：biz_mail 仅做基本格式校验，" +
 			"建议配置学校企业邮域名白名单，防止个人邮箱或异常值入库")
+	}
+	if cfg.MailResolver == "wecom_oauth" && cfg.WecomMappingTTL > 0 {
+		logger.Warn("已启用映射新鲜度检查（WXWORK_MAPPING_TTL_DAYS>0）：请确认 MYSQL_DSN 的 loc 与数据库时区一致，"+
+			"否则 updated_at 的年龄判断会按小时级偏移，导致映射被提前判定过期而频繁重新授权",
+			"dsn_loc", cfg.MySQLLoc)
 	}
 	return srv, nil
 }
@@ -219,4 +225,45 @@ func (s *server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	// 末尾带换行：交互式 curl /healthz 时输出单独成行，
 	// 不会与 shell 提示符粘连导致误判为「无返回」。
 	_, _ = w.Write([]byte("ok\n"))
+}
+
+// readyProbeTimeout 是就绪探测的独立超时：探测只做一次 Ping，不应拖住请求。
+const readyProbeTimeout = 3 * time.Second
+
+// handleReadyz 供负载均衡 / 运维判断「当前能否正常提供登录服务」。
+//
+// 与 /healthz 的分工：
+//   - /healthz 是存活探针：只证明进程活着，映射库挂了也返回 200，
+//     避免容器被反复重启（重启并不能修复外部数据库故障）。
+//   - /readyz 是就绪探针：wecom_oauth 模式下会真实 Ping 映射库，
+//     不可用时返回 503，让「容器健康但所有登录都兜底」的隐性故障可被发现。
+//
+// 探测使用独立 ctx（不继承请求 ctx）：客户端提前断开不应让探测被取消。
+// 响应体只输出 ready / not ready，不回显任何连接信息（含数据库密码）。
+func (s *server) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+
+	// 非 wecom_oauth 模式不依赖数据库，直接就绪。
+	if s.mapping == nil {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ready\n"))
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), readyProbeTimeout)
+	defer cancel()
+	if err := s.mapping.Ping(ctx); err != nil {
+		s.logger.Warn("就绪探测失败：映射库不可用", "err", err)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("not ready\n"))
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("ready\n"))
 }

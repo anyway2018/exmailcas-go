@@ -60,6 +60,15 @@ check-env:
 	    grep -qE "^$$k=.+" .env || { echo "wecom_oauth 模式（默认）缺少必填项 $$k"; exit 1; }; \
 	  done; \
 	  if grep -qE '^MYSQL_DSN=.*请填写' .env; then echo "MYSQL_DSN 仍含「请填写」占位符"; exit 1; fi; \
+	  if ! grep -qE '^MYSQL_DSN=[^#]*[?&]parseTime=true' .env; then \
+	    echo "MYSQL_DSN 必须包含 parseTime=true（服务启动时也会强制校验，缺失会拒绝启动）"; exit 1; \
+	  fi; \
+	fi
+	@if grep -qE '^COMPOSE_PROFILES=[^#]*mysql' .env; then \
+	  for k in MYSQL_PASSWORD MYSQL_ROOT_PASSWORD; do \
+	    grep -qE "^$$k=.+" .env || { echo "已启用 mysql profile，但缺少 $$k"; exit 1; }; \
+	    if grep -qE "^$$k=.*请填写" .env; then echo "$$k 仍含「请填写」占位符"; exit 1; fi; \
+	  done; \
 	fi
 	@echo "必填项检查通过"
 

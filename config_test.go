@@ -194,6 +194,9 @@ func TestLoadConfigInvalidValues(t *testing.T) {
 		{"超时非法", "HTTP_TIMEOUT_SEC", "0"},
 		{"超时非数字", "HTTP_TIMEOUT_SEC", "abc"},
 		{"skew 负数", "TOKEN_CACHE_SKEW_SEC", "-1"},
+		{"DSN 缺 parseTime", "MYSQL_DSN", "user:pass@tcp(127.0.0.1:3306)/mailcas"},
+		{"DSN 显式关 parseTime", "MYSQL_DSN", "user:pass@tcp(127.0.0.1:3306)/mailcas?parseTime=false"},
+		{"DSN 格式非法", "MYSQL_DSN", "not-a-dsn"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -212,7 +215,7 @@ func TestLoadConfigInvalidValues(t *testing.T) {
 }
 
 func TestLoadConfigReservedPath(t *testing.T) {
-	for _, p := range []string{"/healthz", "/metrics"} {
+	for _, p := range []string{"/healthz", "/readyz", "/metrics"} {
 		t.Run(p, func(t *testing.T) {
 			setValidConfig(t)
 			t.Setenv("LOGIN_PATH", p)
@@ -220,6 +223,51 @@ func TestLoadConfigReservedPath(t *testing.T) {
 				t.Fatalf("LOGIN_PATH=%s 与内建端点冲突，应校验失败", p)
 			}
 		})
+		t.Run("callback"+p, func(t *testing.T) {
+			setValidConfig(t)
+			t.Setenv("WXWORK_CALLBACK_PATH", p)
+			if _, err := loadConfig(); err == nil {
+				t.Fatalf("WXWORK_CALLBACK_PATH=%s 与内建端点冲突，应校验失败", p)
+			}
+		})
+	}
+}
+
+// TestLoadConfigDSNParseTimeRequired 验证 MYSQL_DSN 必须带 parseTime=true。
+//
+// 背景：映射表 updated_at 是 DATETIME，驱动默认返回 []byte，Lookup 扫描进
+// time.Time 必然报错——所有登录都会失败并兜底，而日志只有一句
+// 「查询邮箱映射失败」。必须在启动阶段 fail fast，而不是留给学校去猜。
+func TestLoadConfigDSNParseTimeRequired(t *testing.T) {
+	setValidConfig(t)
+	t.Setenv("MYSQL_DSN", "user:SuperSecretPassw0rd@tcp(127.0.0.1:3306)/mailcas")
+	_, err := loadConfig()
+	if err == nil {
+		t.Fatal("缺少 parseTime=true 的 DSN 应拒绝启动")
+	}
+	if !strings.Contains(err.Error(), "parseTime=true") {
+		t.Errorf("错误信息应明确指出需要 parseTime=true，实际: %v", err)
+	}
+	if strings.Contains(err.Error(), "SuperSecretPassw0rd") {
+		t.Fatalf("错误信息泄露了数据库密码: %v", err)
+	}
+
+	// 非法 DSN 同样拒绝启动，且同样不得回显密码
+	t.Setenv("MYSQL_DSN", "user:SuperSecretPassw0rd@tcp(127.0.0.1:3306)")
+	if _, err := loadConfig(); err == nil {
+		t.Fatal("非法 DSN 应拒绝启动")
+	} else if strings.Contains(err.Error(), "SuperSecretPassw0rd") {
+		t.Fatalf("错误信息泄露了数据库密码: %v", err)
+	}
+
+	// 合法 DSN 通过，并记录时区供启动告警使用
+	t.Setenv("MYSQL_DSN", "user:pass@tcp(127.0.0.1:3306)/mailcas?parseTime=true&loc=Local")
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("合法 DSN 应通过校验: %v", err)
+	}
+	if cfg.MySQLLoc != "Local" {
+		t.Fatalf("应记录 DSN 时区 Local，实际 %q", cfg.MySQLLoc)
 	}
 }
 

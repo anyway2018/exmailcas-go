@@ -18,7 +18,7 @@
 - **极简依赖**：唯一第三方依赖为 MySQL 驱动（纯 Go）；默认 `wecom_oauth` 模式仅增加一张 MySQL 映射表（启动自动建表），无 Redis，适合学校内网离线编译与部署。
 - **token 无状态**：token 仅缓存在进程内存，重启即重新获取；映射以 MySQL 为唯一可信源。已失效的 `wecom` 兼容模式不打开任何数据库连接。
 - **安全基线**：只读根文件系统、非 root 运行、丢弃全部 capabilities、TLS 证书校验、结构化脱敏日志、`Cache-Control: no-store` 防重放。
-- **可观测性**：`/healthz` 健康检查、`/metrics` Prometheus 指标、构建版本注入。
+- **可观测性**：`/healthz` 存活检查、`/readyz` 就绪检查（探测映射库）、`/metrics` Prometheus 指标、构建版本注入。
 - **一键 HTTPS**：可选 `tls` profile 内置 Nginx + Certbot 容器，自动申请与续期 Let's Encrypt 证书、80 跳 443、`/metrics` 不对外暴露，无需宿主机 cron 或挂载 `docker.sock`。
 - **工程规范**：单元测试、`go vet`、`make check-env`、GitHub Actions CI。
 
@@ -34,7 +34,8 @@ make check-env            # 校验必填项已填、无「请填写」占位符
 docker compose up -d --build
 
 # 3. 验证健康检查与版本
-curl http://127.0.0.1:8080/healthz   # 返回 ok
+curl http://127.0.0.1:8080/healthz   # 存活：返回 ok
+curl -i http://127.0.0.1:8080/readyz # 就绪：映射库可用返回 200 ready，不可用返回 503
 curl http://127.0.0.1:8080/metrics   # 查看指标与 mailcas_build_info
 ```
 
@@ -73,7 +74,7 @@ mailcas-go/
 ├── exmail.go             # 腾讯企业邮：gettoken + get_login_url
 ├── httpclient.go         # 带超时与 TLS 校验的 HTTP 客户端
 ├── token.go              # 并发安全的 token 缓存
-├── handler.go            # /login 主流程编排 + /healthz
+├── handler.go            # /login 主流程编排 + /healthz + /readyz + 企微授权回调
 ├── metrics.go            # /metrics Prometheus 指标
 ├── *_test.go             # 单元测试
 ├── Makefile              # build / test / vet / fmt / check-env / docker-*

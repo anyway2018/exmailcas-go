@@ -30,6 +30,9 @@ services:
         max-size: "10m"
         max-file: "5"
     healthcheck:
+      # 存活探针用 /healthz（只证明进程活着）：映射库故障时不应重启容器，
+      # 重启修不好外部数据库。就绪状态请用 /readyz（会探测映射库），
+      # 供 Nginx / LB 判断是否把流量交给本实例。
       # 使用 wget（busybox 自带）而非 curl，避免额外安装依赖
       test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8080/healthz"]
       interval: 30s
@@ -49,10 +52,14 @@ services:
     profiles: ["mysql"]
     restart: unless-stopped
     environment:
+      # 这两个密码用 :- 而非 :? —— compose 在解析整份文件时就会做变量插值，
+      # 用 :? 会让「未启用 mysql profile」的默认部署也因缺变量而直接报错。
+      # 缺失时的保护改为两层：mysql 镜像自身会拒绝空密码启动；
+      # `make check-env` 在 COMPOSE_PROFILES 含 mysql 时强制要求这两项。
       MYSQL_DATABASE: mailcas
       MYSQL_USER: mailcas
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?请在 .env 设置 MYSQL_PASSWORD}
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请在 .env 设置 MYSQL_ROOT_PASSWORD}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-}
       TZ: Asia/Shanghai
     volumes:
       - ./deploy/mysql-data:/var/lib/mysql

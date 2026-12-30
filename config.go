@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 // Config 保存服务运行所需的全部配置，均来自环境变量。
@@ -34,6 +36,7 @@ type Config struct {
 
 	WecomAgentID          int           // 自建应用 agentid（snsapi_privateinfo 下必填）
 	MySQLDSN              string        // 映射库 DSN，如 user:pass@tcp(host:3306)/mailcas?parseTime=true（绝不写入日志）
+	MySQLLoc              string        // DSN 解析出的时区（仅用于启动告警，不含密码），默认 UTC
 	WecomCallbackPath     string        // OAuth 回调路由，默认 /wecom/callback
 	WecomStateTTL         time.Duration // 授权 state 有效期（一次性），默认 300s
 	WecomMappingTTL       time.Duration // 映射新鲜度：超龄重新授权；0 = 不过期（靠自愈机制）
@@ -167,7 +170,7 @@ func loadConfig() (*Config, error) {
 	}
 
 	// LOGIN_PATH 不能与内建端点冲突
-	if cfg.LoginPath == "/healthz" || cfg.LoginPath == "/metrics" {
+	if isReservedPath(cfg.LoginPath) {
 		return nil, fmt.Errorf("LOGIN_PATH 不能为内建端点 %s", cfg.LoginPath)
 	}
 
@@ -185,11 +188,13 @@ func loadConfig() (*Config, error) {
 		if cfg.MySQLDSN == "" {
 			return nil, fmt.Errorf("MAIL_RESOLVER=wecom_oauth 必须配置 MYSQL_DSN（映射库连接串）")
 		}
+		if err := validateMySQLDSN(cfg); err != nil {
+			return nil, err
+		}
 		if cfg.WecomAgentID <= 0 {
 			return nil, fmt.Errorf("MAIL_RESOLVER=wecom_oauth 必须配置 WXWORK_AGENTID（snsapi_privateinfo 授权下 agentid 必填）")
 		}
-		if cfg.WecomCallbackPath == cfg.LoginPath ||
-			cfg.WecomCallbackPath == "/healthz" || cfg.WecomCallbackPath == "/metrics" {
+		if cfg.WecomCallbackPath == cfg.LoginPath || isReservedPath(cfg.WecomCallbackPath) {
 			return nil, fmt.Errorf("WXWORK_CALLBACK_PATH 不能与 LOGIN_PATH 或内建端点冲突：%s", cfg.WecomCallbackPath)
 		}
 		if err := validateHTTPURL("WXWORK_API_BASE", cfg.WecomAPIBase); err != nil {
@@ -213,6 +218,42 @@ func loadConfig() (*Config, error) {
 		return nil, fmt.Errorf("不支持的 LOG_LEVEL=%q", cfg.LogLevel)
 	}
 	return cfg, nil
+}
+
+// isReservedPath 判断路径是否为内建端点（不可被 LOGIN_PATH / 回调路由占用）。
+func isReservedPath(p string) bool {
+	switch p {
+	case "/healthz", "/readyz", "/metrics":
+		return true
+	default:
+		return false
+	}
+}
+
+// validateMySQLDSN 用驱动自身解析 DSN，确保格式合法且**必须开启 parseTime**，
+// 并把解析出的时区写入 cfg.MySQLLoc（仅用于启动告警）。
+//
+// 为什么强制 parseTime=true：映射表 updated_at 是 DATETIME，驱动默认以 []byte
+// 返回，Lookup 扫描进 time.Time 会直接报错——表现为「每一次登录都失败并兜底」，
+// 而日志只有一句「查询邮箱映射失败」，运维几乎无法定位。因此在启动阶段 fail fast，
+// 把这个必然故障提前到配置校验。
+//
+// 错误信息绝不回显 DSN（其中含数据库密码）；驱动自身的报错也不含 DSN 内容。
+func validateMySQLDSN(cfg *Config) error {
+	dsnCfg, err := mysql.ParseDSN(cfg.MySQLDSN)
+	if err != nil {
+		return fmt.Errorf("MYSQL_DSN 格式非法（%v）；正确示例：user:pass@tcp(host:3306)/mailcas?parseTime=true&loc=Local&timeout=5s", err)
+	}
+	if !dsnCfg.ParseTime {
+		return fmt.Errorf("MYSQL_DSN 必须包含 parseTime=true：映射表的 DATETIME 字段需读入时间类型，" +
+			"缺少该参数会导致所有登录在查询映射时失败并兜底")
+	}
+	if dsnCfg.Loc != nil {
+		cfg.MySQLLoc = dsnCfg.Loc.String()
+	} else {
+		cfg.MySQLLoc = "UTC"
+	}
+	return nil
 }
 
 // validateHTTPURL 校验 URL 必须是 http/https 绝对地址，且主机名非空。

@@ -35,8 +35,10 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	// 健康检查与指标接口固定挂载，不受 LOGIN_PATH 影响
+	// 健康检查与指标接口固定挂载，不受 LOGIN_PATH 影响。
+	// /healthz 只做存活探测；/readyz 会探测映射库（wecom_oauth 模式），供 LB 判断能否服务。
 	mux.HandleFunc("/healthz", srv.handleHealthz)
+	mux.HandleFunc("/readyz", srv.handleReadyz)
 	mux.HandleFunc("/metrics", srv.metrics.handleMetrics)
 
 	// 企微 OAuth2 授权回调（仅 wecom_oauth 模式）。
