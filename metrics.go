@@ -15,6 +15,7 @@ type metrics struct {
 	resolveFail    atomic.Int64
 	exmailFail     atomic.Int64
 	wecomOAuthFail atomic.Int64 // 企微 OAuth 授权回调失败（state 无效/身份不匹配/未开通邮箱等）
+	userError      atomic.Int64 // 业务规则拒绝（中间库无此 uid / 状态异常 / 邮箱域名不符等）
 	durationMS     atomic.Int64 // 成功请求的累计耗时（毫秒）
 	durationCount  atomic.Int64
 }
@@ -37,6 +38,8 @@ func (m *metrics) incFailure(stage string) {
 		m.exmailFail.Add(1)
 	case "wecom_oauth":
 		m.wecomOAuthFail.Add(1)
+	case "user_error":
+		m.userError.Add(1)
 	}
 }
 
@@ -63,6 +66,7 @@ func (m *metrics) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "mailcas_sso_failure_total{stage=\"resolve\"} %d\n", m.resolveFail.Load())
 	fmt.Fprintf(w, "mailcas_sso_failure_total{stage=\"get_login_url\"} %d\n", m.exmailFail.Load())
 	fmt.Fprintf(w, "mailcas_sso_failure_total{stage=\"wecom_oauth\"} %d\n", m.wecomOAuthFail.Load())
+	fmt.Fprintf(w, "mailcas_sso_failure_total{stage=\"user_error\"} %d\n", m.userError.Load())
 	fmt.Fprintf(w, "# HELP mailcas_sso_duration_ms_avg 成功登录平均耗时（毫秒）\n")
 	fmt.Fprintf(w, "# TYPE mailcas_sso_duration_ms_avg gauge\n")
 	fmt.Fprintf(w, "mailcas_sso_duration_ms_avg %.2f\n", avgMS)

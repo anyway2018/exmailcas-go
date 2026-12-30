@@ -25,10 +25,10 @@ type Config struct {
 	CASLoginPath    string // CAS 登录路径，如 "/login" 或 "/cas/login"
 	CASValidatePath string // CAS 票据校验路径，如 "/serviceValidate" 或 "/cas/serviceValidate"
 
-	MailResolver string // 工号->邮箱映射来源：wecom_oauth（OAuth2 成员授权，方案 C，默认）/ wecom（通讯录 user/get，已失效仅保留兼容）
+	MailResolver string // 工号->邮箱映射来源：wecom_oauth（OAuth2 成员授权 + 自建映射表，方案 C，默认）/ external_db（校方现成中间库）/ wecom（通讯录 user/get，已失效仅保留兼容）
 
 	WecomCorpID         string // 企业微信 corpid
-	WecomSecret         string // 企业微信自建应用 secret（wecom_oauth 模式调 OAuth 接口 / wecom 模式读通讯录）
+	WecomSecret         string // 企业微信自建应用 secret（wecom_oauth/external_db 模式调 OAuth 接口 / wecom 模式读通讯录）
 	WecomUserIDTemplate string // 工号到企业微信 userid 的模板，'{uid}' 代表 CAS 工号
 	WecomMailField      string // 从通讯录成员取哪个邮箱字段：biz_mail / email（仅 wecom 模式；该模式已取不到敏感字段）
 
@@ -43,6 +43,19 @@ type Config struct {
 	WecomMailAllowDomains []string      // biz_mail 域名白名单（学校企业邮域名），空 = 仅基本格式校验并告警
 	WecomAPIBase          string        // 企微 API 基址，默认 https://qyapi.weixin.qq.com/cgi-bin（测试可注入）
 	WecomAuthorizeBase    string        // 授权页基址，默认 https://open.weixin.qq.com（测试可注入）
+
+	// ---- 以下仅 MAIL_RESOLVER=external_db（校方中间库）使用 ----
+
+	ExtDBDSN            string           // 中间库 DSN（绝不写入日志）；不要求 parseTime（本模式不读 DATETIME 列）
+	ExtDBLoc            string           // DSN 解析出的时区（仅用于日志，不含密码）
+	ExtUserTable        string           // 人员表名，默认 user（必须是安全标识符）
+	ExtSSOTable         string           // SSO 状态侧表名，默认 exmail_sso（必须是安全标识符）
+	ExtAllowedStatuses  []int            // 允许登录的 status 值，默认 [1]（1正常；2离职 3退学 拒绝）
+	ExtMailAllowDomains []string         // 邮箱域名白名单，**精确匹配**，必填（客户要求只允许固定域名）
+	ExtRoleDomainMap    map[int][]string // 可选：身份 -> 允许域名，用于交叉校验防串号
+	ExtMailMaxLen       int              // 邮箱长度上限，对齐 user.mail 列宽，默认 50
+	ExtTrackLastCheck   bool             // 是否每次成功登录后更新侧表 last_check，默认 false（避免无谓写库）
+	ErrorPageURL        string           // 可选：业务错误的自定义错误页；空 = 使用内置错误页
 
 	ExmailCorpID string // 腾讯企业邮 corpid
 	ExmailSecret string // 企业邮 login_secret（用于 get_login_url）
@@ -91,6 +104,14 @@ func loadConfig() (*Config, error) {
 		ExmailSecret:          getEnv("EXMAIL_LOGIN_SECRET", ""),
 		FallbackURL:           getEnv("FALLBACK_URL", ""),
 		LogLevel:              strings.ToLower(getEnv("LOG_LEVEL", "info")),
+
+		// ---- external_db（校方中间库）----
+		ExtDBDSN:            getEnv("EXT_DB_DSN", ""),
+		ExtUserTable:        getEnv("EXT_USER_TABLE", "user"),
+		ExtSSOTable:         getEnv("EXT_SSO_TABLE", "exmail_sso"),
+		ExtMailAllowDomains: parseList(getEnv("EXT_MAIL_ALLOW_DOMAINS", "")),
+		ExtTrackLastCheck:   parseBool(getEnv("EXT_TRACK_LAST_CHECK", "false")),
+		ErrorPageURL:        strings.TrimRight(getEnv("ERROR_PAGE_URL", ""), "/"),
 	}
 
 	// 数值项解析
@@ -127,6 +148,27 @@ func loadConfig() (*Config, error) {
 	cfg.WecomMappingTTL = time.Duration(mappingTTLDays) * 24 * time.Hour
 
 	cfg.MySQLDSN = getEnv("MYSQL_DSN", "")
+
+	// ---- external_db（校方中间库）数值与映射项 ----
+	maxLen, err := strconv.Atoi(getEnv("EXT_MAIL_MAX_LEN", "50"))
+	if err != nil || maxLen <= 0 || maxLen > 255 {
+		return nil, fmt.Errorf("EXT_MAIL_MAX_LEN 必须是 1~255 的整数（应与中间库 mail 列宽度一致，默认 50）")
+	}
+	cfg.ExtMailMaxLen = maxLen
+
+	statuses, err := parseIntList(getEnv("EXT_ALLOWED_STATUS", "1"))
+	if err != nil {
+		return nil, fmt.Errorf("EXT_ALLOWED_STATUS 必须是非负整数列表（逗号分隔），默认 1：%w", err)
+	}
+	cfg.ExtAllowedStatuses = statuses
+
+	if raw := getEnv("EXT_ROLE_DOMAIN_MAP", ""); raw != "" {
+		m, err := parseRoleDomainMap(raw)
+		if err != nil {
+			return nil, err
+		}
+		cfg.ExtRoleDomainMap = m
+	}
 
 	// 必填项校验：缺失则启动失败（fail fast），避免带着空密钥或误连默认学校上线
 	required := map[string]string{
@@ -208,8 +250,52 @@ func loadConfig() (*Config, error) {
 				return nil, fmt.Errorf("WXWORK_MAIL_ALLOW_DOMAINS 只能填域名（不含协议、端口与路径），非法项：%q", h)
 			}
 		}
+	case "external_db":
+		// 校方中间库：OAuth 链路必填项与 wecom_oauth 相同，存储改为外部库。
+		if cfg.ExtDBDSN == "" {
+			return nil, fmt.Errorf("MAIL_RESOLVER=external_db 必须配置 EXT_DB_DSN（中间库连接串）")
+		}
+		if err := validateExtDBDSN(cfg); err != nil {
+			return nil, err
+		}
+		if cfg.WecomAgentID <= 0 {
+			return nil, fmt.Errorf("MAIL_RESOLVER=external_db 必须配置 WXWORK_AGENTID（snsapi_privateinfo 授权下 agentid 必填）")
+		}
+		if cfg.WecomCallbackPath == cfg.LoginPath || isReservedPath(cfg.WecomCallbackPath) {
+			return nil, fmt.Errorf("WXWORK_CALLBACK_PATH 不能与 LOGIN_PATH 或内建端点冲突：%s", cfg.WecomCallbackPath)
+		}
+		if err := validateHTTPURL("WXWORK_API_BASE", cfg.WecomAPIBase); err != nil {
+			return nil, err
+		}
+		if err := validateHTTPURL("WXWORK_AUTHORIZE_BASE", cfg.WecomAuthorizeBase); err != nil {
+			return nil, err
+		}
+		// 表名会被拼进 SQL（无法用占位符），必须严格白名单校验。
+		if !isSafeIdentifier(cfg.ExtUserTable) {
+			return nil, fmt.Errorf("EXT_USER_TABLE 必须是安全标识符（仅字母/数字/下划线，不以数字开头，≤64 字符）：%q", cfg.ExtUserTable)
+		}
+		if !isSafeIdentifier(cfg.ExtSSOTable) {
+			return nil, fmt.Errorf("EXT_SSO_TABLE 必须是安全标识符（仅字母/数字/下划线，不以数字开头，≤64 字符）：%q", cfg.ExtSSOTable)
+		}
+		if cfg.ExtUserTable == cfg.ExtSSOTable {
+			return nil, fmt.Errorf("EXT_USER_TABLE 与 EXT_SSO_TABLE 不能是同一张表")
+		}
+		// 域名白名单必填：客户要求「不是本校域名则报错」，留空等于放弃这层校验。
+		if len(cfg.ExtMailAllowDomains) == 0 {
+			return nil, fmt.Errorf("MAIL_RESOLVER=external_db 必须配置 EXT_MAIL_ALLOW_DOMAINS（邮箱域名白名单，精确匹配，逗号分隔）")
+		}
+		for _, h := range cfg.ExtMailAllowDomains {
+			if strings.ContainsAny(h, "/:@ \t") {
+				return nil, fmt.Errorf("EXT_MAIL_ALLOW_DOMAINS 只能填域名（不含协议、端口与路径），非法项：%q", h)
+			}
+		}
+		if cfg.ErrorPageURL != "" {
+			if err := validateHTTPURL("ERROR_PAGE_URL", cfg.ErrorPageURL); err != nil {
+				return nil, err
+			}
+		}
 	default:
-		return nil, fmt.Errorf("不支持的 MAIL_RESOLVER=%q，仅支持 wecom / wecom_oauth", cfg.MailResolver)
+		return nil, fmt.Errorf("不支持的 MAIL_RESOLVER=%q，仅支持 wecom / wecom_oauth / external_db", cfg.MailResolver)
 	}
 	if !strings.Contains(cfg.WecomUserIDTemplate, "{uid}") {
 		return nil, fmt.Errorf("WXWORK_USERID_TEMPLATE 必须包含占位符 {uid}")
@@ -252,6 +338,30 @@ func validateMySQLDSN(cfg *Config) error {
 		cfg.MySQLLoc = dsnCfg.Loc.String()
 	} else {
 		cfg.MySQLLoc = "UTC"
+	}
+	return nil
+}
+
+// validateExtDBDSN 用驱动自身解析中间库 DSN，确保格式合法。
+//
+// 与 MYSQL_DSN 的关键差异：**不强制 parseTime**。
+// 本模式只读 uid/mail/status/role/sso_state 五列，全部是字符串与整数，
+// 不读取任何 DATETIME 列，因此不存在「扫描进 time.Time 失败」的陷阱。
+// 强制要求反而会让校方按常规习惯写的 DSN 被无故拒绝。
+//
+// 错误信息绝不回显 DSN（其中含数据库密码）；驱动自身的报错也不含 DSN 内容。
+func validateExtDBDSN(cfg *Config) error {
+	dsnCfg, err := mysql.ParseDSN(cfg.ExtDBDSN)
+	if err != nil {
+		return fmt.Errorf("EXT_DB_DSN 格式非法（%v）；正确示例：user:pass@tcp(host:3306)/portal8?timeout=5s", err)
+	}
+	if dsnCfg.DBName == "" {
+		return fmt.Errorf("EXT_DB_DSN 必须指定数据库名（例如 /portal8）")
+	}
+	if dsnCfg.Loc != nil {
+		cfg.ExtDBLoc = dsnCfg.Loc.String()
+	} else {
+		cfg.ExtDBLoc = "UTC"
 	}
 	return nil
 }
@@ -327,7 +437,46 @@ func (c *Config) summary() []any {
 			fields = append(fields, "mail_allow_domains", strings.Join(c.WecomMailAllowDomains, ","))
 		}
 	}
+	if c.MailResolver == "external_db" {
+		fields = append(fields,
+			"wxwork_agentid", c.WecomAgentID,
+			"wecom_callback", c.WecomCallbackPath,
+			"ext_db", "configured", // 只标记已配置，绝不回显 DSN（含密码）
+			"ext_user_table", c.ExtUserTable,
+			"ext_sso_table", c.ExtSSOTable,
+			"ext_allowed_status", intListString(c.ExtAllowedStatuses),
+			"ext_mail_max_len", c.ExtMailMaxLen,
+			"ext_track_last_check", c.ExtTrackLastCheck,
+			"state_ttl", c.WecomStateTTL.String(),
+		)
+		// 域名白名单在 external_db 下必填，直接输出便于核对是否填对学校域名。
+		fields = append(fields, "ext_mail_allow_domains", strings.Join(c.ExtMailAllowDomains, ","))
+		if len(c.ExtRoleDomainMap) > 0 {
+			fields = append(fields, "ext_role_domain_map", roleDomainMapString(c.ExtRoleDomainMap))
+		}
+		if c.ErrorPageURL != "" {
+			fields = append(fields, "error_page_url", c.ErrorPageURL)
+		}
+	}
 	return fields
+}
+
+// intListString 把整数列表拼成逗号分隔字符串（仅用于日志摘要）。
+func intListString(v []int) string {
+	parts := make([]string, 0, len(v))
+	for _, n := range v {
+		parts = append(parts, strconv.Itoa(n))
+	}
+	return strings.Join(parts, ",")
+}
+
+// roleDomainMapString 把身份-域名映射拼成可读字符串（仅用于日志摘要）。
+func roleDomainMapString(m map[int][]string) string {
+	parts := make([]string, 0, len(m))
+	for role, domains := range m {
+		parts = append(parts, strconv.Itoa(role)+"="+strings.Join(domains, "|"))
+	}
+	return strings.Join(parts, ",")
 }
 
 // parseList 解析逗号分隔的列表（域名白名单等），去空白、去空项、去重（保留顺序）。
@@ -365,4 +514,35 @@ func getEnv(key, def string) string {
 		}
 	}
 	return def
+}
+
+// parseBool 解析布尔环境变量。仅接受 true/false（大小写不敏感），
+// 其他值一律按 false 处理——开关类配置宁可不开，不可误开。
+func parseBool(s string) bool {
+	return strings.EqualFold(strings.TrimSpace(s), "true")
+}
+
+// parseIntList 解析逗号分隔的非负整数列表，去空白、去空项、去重（保留顺序）。
+func parseIntList(s string) ([]int, error) {
+	var out []int
+	seen := make(map[int]bool)
+	for _, part := range strings.Split(s, ",") {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			continue
+		}
+		n, err := strconv.Atoi(item)
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("非法整数 %q", item)
+		}
+		if seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("列表为空")
+	}
+	return out, nil
 }

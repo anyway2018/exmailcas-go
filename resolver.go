@@ -24,9 +24,10 @@ type MailResolver interface {
 }
 
 // newMailResolver 按配置选择映射实现。
-// store 仅 wecom_oauth 模式需要（由 newServer 先行初始化并持有，供优雅关闭）；
-// 其他模式传 nil。未来新增数据源时，在此增加 case 即可。
-func newMailResolver(cfg *Config, client *http.Client, store mappingStore, logger *slog.Logger) (MailResolver, error) {
+// store 仅 wecom_oauth 模式需要、extStore 仅 external_db 模式需要
+// （均由 newServer 先行初始化并持有，供优雅关闭）；其他模式传 nil。
+// 未来新增数据源时，在此增加 case 即可。
+func newMailResolver(cfg *Config, client *http.Client, store mappingStore, extStore externalStore, logger *slog.Logger) (MailResolver, error) {
 	switch cfg.MailResolver {
 	case "wecom":
 		return &wecomResolver{
@@ -41,16 +42,12 @@ func newMailResolver(cfg *Config, client *http.Client, store mappingStore, logge
 		if store == nil {
 			return nil, fmt.Errorf("MAIL_RESOLVER=wecom_oauth 需要 MySQL 映射存储（MYSQL_DSN）")
 		}
-		return &wecomOAuthResolver{
-			client:        client,
-			cfg:           cfg,
-			cache:         &tokenCache{},
-			store:         store,
-			states:        newOAuthStateStore(cfg.WecomStateTTL, 10000),
-			apiBase:       cfg.WecomAPIBase,
-			authorizeBase: cfg.WecomAuthorizeBase,
-			logger:        logger,
-		}, nil
+		return newWecomOAuthResolver(client, cfg, store, logger), nil
+	case "external_db":
+		if extStore == nil {
+			return nil, fmt.Errorf("MAIL_RESOLVER=external_db 需要中间库存储（EXT_DB_DSN）")
+		}
+		return newExternalDBResolver(client, cfg, extStore, logger), nil
 	default:
 		return nil, fmt.Errorf("未注册的映射来源: %s", cfg.MailResolver)
 	}

@@ -163,18 +163,9 @@ func newOAuthTestConfig(mockURL string) *Config {
 func newOAuthTestServer(cfg *Config, store mappingStore) *server {
 	client := newHTTPClient(cfg.HTTPTimeout)
 	return &server{
-		cfg:    cfg,
-		client: client,
-		resolver: &wecomOAuthResolver{
-			client:        client,
-			cfg:           cfg,
-			cache:         &tokenCache{},
-			store:         store,
-			states:        newOAuthStateStore(cfg.WecomStateTTL, 10000),
-			apiBase:       cfg.WecomAPIBase,
-			authorizeBase: cfg.WecomAuthorizeBase,
-			logger:        newLogger("error"),
-		},
+		cfg:      cfg,
+		client:   client,
+		resolver: newWecomOAuthResolver(client, cfg, store, newLogger("error")),
 		exmail: &exmailClient{
 			client:  client,
 			cfg:     cfg,

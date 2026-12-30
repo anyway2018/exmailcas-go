@@ -16,27 +16,41 @@ type server struct {
 	exmail   *exmailClient // 企业邮 API 客户端（含独立 token 缓存）
 	metrics  *metrics
 	logger   *slog.Logger
-	mapping  mappingStore // 邮箱映射库（仅 wecom_oauth 模式），nil 表示未启用，供优雅关闭
+	mapping  mappingStore  // 自建映射库（仅 wecom_oauth 模式），nil 表示未启用，供优雅关闭
+	extStore externalStore // 校方中间库（仅 external_db 模式），nil 表示未启用，供优雅关闭与就绪探测
 }
 
 func newServer(cfg *Config, logger *slog.Logger) (*server, error) {
 	client := newHTTPClient(cfg.HTTPTimeout)
 
-	// wecom_oauth（方案 C）：映射库是核心依赖，初始化失败 fail fast 拒绝启动，
+	// 两种模式都把存储视为核心依赖：初始化失败 fail fast 拒绝启动，
 	// 避免带病上线后所有登录都兜底。其他模式不打开任何数据库连接。
-	var store mappingStore
-	if cfg.MailResolver == "wecom_oauth" {
+	var (
+		store    mappingStore
+		extStore externalStore
+	)
+	switch cfg.MailResolver {
+	case "wecom_oauth":
 		var err error
 		store, err = newMySQLMappingStore(cfg.MySQLDSN)
 		if err != nil {
 			return nil, err
 		}
+	case "external_db":
+		var err error
+		extStore, err = newMySQLExternalStore(cfg)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	resolver, err := newMailResolver(cfg, client, store, logger)
+	resolver, err := newMailResolver(cfg, client, store, extStore, logger)
 	if err != nil {
 		if store != nil {
 			_ = store.Close()
+		}
+		if extStore != nil {
+			_ = extStore.Close()
 		}
 		return nil, err
 	}
@@ -50,14 +64,16 @@ func newServer(cfg *Config, logger *slog.Logger) (*server, error) {
 			cache:   &tokenCache{},
 			apiBase: defaultExmailAPIBase,
 		},
-		metrics: newMetrics(),
-		logger:  logger,
-		mapping: store,
+		metrics:  newMetrics(),
+		logger:   logger,
+		mapping:  store,
+		extStore: extStore,
 	}
 	if cfg.MailResolver == "wecom" {
 		logger.Warn("MAIL_RESOLVER=wecom（通讯录 user/get）已失效：企业微信敏感字段（biz_mail/email 等）" +
 			"一律需成员 OAuth2 授权，2022-06-20 之前创建的存量应用实测同样取不到。" +
-			"该模式仅保留历史兼容，实际登录将全部兜底；请改用 MAIL_RESOLVER=wecom_oauth（方案 C：成员授权 + MySQL 映射）")
+			"该模式仅保留历史兼容，实际登录将全部兜底；请改用 MAIL_RESOLVER=wecom_oauth（方案 C：成员授权 + MySQL 映射）" +
+			"或 external_db（学校提供现成中间库）")
 	}
 	if cfg.MailResolver == "wecom_oauth" && len(cfg.WecomMailAllowDomains) == 0 {
 		logger.Warn("未配置 WXWORK_MAIL_ALLOW_DOMAINS：biz_mail 仅做基本格式校验，" +
@@ -67,6 +83,10 @@ func newServer(cfg *Config, logger *slog.Logger) (*server, error) {
 		logger.Warn("已启用映射新鲜度检查（WXWORK_MAPPING_TTL_DAYS>0）：请确认 MYSQL_DSN 的 loc 与数据库时区一致，"+
 			"否则 updated_at 的年龄判断会按小时级偏移，导致映射被提前判定过期而频繁重新授权",
 			"dsn_loc", cfg.MySQLLoc)
+	}
+	if cfg.MailResolver == "external_db" && cfg.ExtTrackLastCheck {
+		logger.Info("已启用 EXT_TRACK_LAST_CHECK：每次成功登录都会 UPDATE 侧表 last_check，" +
+			"请确认中间库账号已获侧表 UPDATE 权限且写入压力可接受")
 	}
 	return srv, nil
 }
@@ -102,7 +122,7 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	// 第三步：按配置的映射来源，把工号解析为邮箱登录账号
 	info, err := s.resolver.Resolve(ctx, uid)
 	if err != nil {
-		// 方案 C 第②层：映射未命中不是失败，而是把浏览器 302 到企微授权页，
+		// 映射未命中不是失败，而是把浏览器 302 到企微授权页，
 		// 成员点「同意」后由 /wecom/callback 完成落库并继续登录。
 		if errors.Is(err, errNeedAuthorization) {
 			if ar, ok := s.resolver.(authorizationResolver); ok {
@@ -115,6 +135,16 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 				}
 				err = aerr // 签发 state 失败等，按普通失败兜底
 			}
+		}
+		// 业务错误（中间库无此 uid / 状态异常 / 邮箱域名不符等）：
+		// 给用户可读的原因，而不是默默跳到邮箱登录页让其反复重试。
+		if ufe, ok := asUserFacingError(err); ok {
+			s.metrics.incFailure("user_error")
+			s.logger.Warn("login rejected by business rule",
+				append(logBase, "uid", uid, "code", ufe.code, "err", err,
+					"elapsed_ms", time.Since(start).Milliseconds())...)
+			s.handleUserFacingError(w, r, ufe)
+			return
 		}
 		s.metrics.incFailure("resolve")
 		s.logger.Warn("mail resolve failed",
@@ -164,6 +194,11 @@ func (s *server) finishLogin(w http.ResponseWriter, r *http.Request, uid string,
 	s.metrics.incSuccess(time.Since(start).Milliseconds())
 	s.logger.Info("sso success",
 		append(logBase, "uid", uid, "account_status", info.Status, "elapsed_ms", time.Since(start).Milliseconds())...)
+
+	// 记录成功（可选实现，失败只记日志，绝不影响已成功的跳转）。
+	if ar, ok := s.resolver.(authorizationResolver); ok {
+		ar.MarkLoginSuccess(ctx, uid)
+	}
 	noStoreRedirect(w, r, loginURL)
 }
 
@@ -190,6 +225,15 @@ func (s *server) handleWecomCallback(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	uid, info, err := ar.CompleteAuthorization(r.Context(), r)
 	if err != nil {
+		// 业务错误（未开通邮箱 / 授权失效 / 中间库无此 uid 等）给用户可读原因。
+		if ufe, ok := asUserFacingError(err); ok {
+			s.metrics.incFailure("user_error")
+			s.logger.Warn("wecom oauth rejected by business rule",
+				"school", s.cfg.SchoolName, "uid", uid, "code", ufe.code, "err", err,
+				"elapsed_ms", time.Since(start).Milliseconds())
+			s.handleUserFacingError(w, r, ufe)
+			return
+		}
 		s.metrics.incFailure("wecom_oauth")
 		s.logger.Warn("wecom oauth callback failed",
 			"school", s.cfg.SchoolName, "uid", uid, "err", err,
@@ -249,8 +293,8 @@ func (s *server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 
-	// 非 wecom_oauth 模式不依赖数据库，直接就绪。
-	if s.mapping == nil {
+	// 非数据库模式直接就绪。
+	if s.mapping == nil && s.extStore == nil {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ready\n"))
 		return
@@ -258,12 +302,21 @@ func (s *server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), readyProbeTimeout)
 	defer cancel()
-	if err := s.mapping.Ping(ctx); err != nil {
-		s.logger.Warn("就绪探测失败：映射库不可用", "err", err)
+	if err := s.pingStore(ctx); err != nil {
+		s.logger.Warn("就绪探测失败：存储库不可用", "err", err)
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = w.Write([]byte("not ready\n"))
 		return
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ready\n"))
+}
+
+// pingStore 探测当前模式所用的存储（自建映射库或校方中间库）。
+// 两种模式互斥，newServer 只装配其中一个。
+func (s *server) pingStore(ctx context.Context) error {
+	if s.mapping != nil {
+		return s.mapping.Ping(ctx)
+	}
+	return s.extStore.Ping(ctx)
 }

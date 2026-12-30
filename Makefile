@@ -55,7 +55,20 @@ check-env:
 	done
 	@if grep -qE '^([A-Z_]+)=请填写' .env; then echo ".env 中仍有「请填写」占位符，请先填真实值"; exit 1; fi
 	@if grep -qE '^(WXWORK_CORPID|EXMAIL_CORPID)=ww_xxxx' .env; then echo ".env 中 corpid 仍为占位符 ww_xxxxxxxxxxxx，请填写真实 corpid"; exit 1; fi
-	@if ! grep -qE '^MAIL_RESOLVER=wecom[[:space:]]*$$' .env; then \
+	@if grep -qE '^MAIL_RESOLVER=wecom[[:space:]]*$$' .env; then \
+	  : ; \
+	elif grep -qE '^MAIL_RESOLVER=external_db[[:space:]]*$$' .env; then \
+	  for k in EXT_DB_DSN EXT_MAIL_ALLOW_DOMAINS WXWORK_AGENTID; do \
+	    grep -qE "^$$k=.+" .env || { echo "external_db 模式缺少必填项 $$k"; exit 1; }; \
+	  done; \
+	  if grep -qE '^EXT_DB_DSN=.*请填写' .env; then echo "EXT_DB_DSN 仍含「请填写」占位符"; exit 1; fi; \
+	  if ! grep -qE '^EXT_DB_DSN=[^#]*/[^/?]+' .env; then \
+	    echo "EXT_DB_DSN 必须指定数据库名（例如 /portal8）"; exit 1; \
+	  fi; \
+	  if grep -qE '^EXT_DB_DSN=[^#]*[?&]parseTime' .env; then \
+	    echo "提示：EXT_DB_DSN 不需要 parseTime（external_db 模式不读 DATETIME 列），可移除以免混淆"; \
+	  fi; \
+	else \
 	  for k in MYSQL_DSN WXWORK_AGENTID; do \
 	    grep -qE "^$$k=.+" .env || { echo "wecom_oauth 模式（默认）缺少必填项 $$k"; exit 1; }; \
 	  done; \

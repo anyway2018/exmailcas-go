@@ -41,10 +41,10 @@ func main() {
 	mux.HandleFunc("/readyz", srv.handleReadyz)
 	mux.HandleFunc("/metrics", srv.metrics.handleMetrics)
 
-	// 企微 OAuth2 授权回调（仅 wecom_oauth 模式）。
+	// 企微 OAuth2 授权回调（wecom_oauth 与 external_db 模式都需要）。
 	// 必须在登录入口之前注册：LOGIN_PATH="/" 时登录兜底所有未匹配路径，
 	// 显式注册的回调路由优先级更高，不会被吞掉。
-	if cfg.MailResolver == "wecom_oauth" {
+	if cfg.MailResolver == "wecom_oauth" || cfg.MailResolver == "external_db" {
 		mux.HandleFunc(cfg.WecomCallbackPath, srv.handleWecomCallback)
 	}
 
@@ -116,6 +116,11 @@ func main() {
 	if srv.mapping != nil {
 		if err := srv.mapping.Close(); err != nil {
 			logger.Error("关闭映射数据库连接失败", "err", err)
+		}
+	}
+	if srv.extStore != nil {
+		if err := srv.extStore.Close(); err != nil {
+			logger.Error("关闭中间库连接失败", "err", err)
 		}
 	}
 	logger.Info("mailcas-go 已停止")

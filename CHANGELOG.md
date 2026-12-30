@@ -1,5 +1,19 @@
 # 变更记录
 
+## v3.6.0 — 新增 `external_db` 来源层：对接校方现成中间库（门户人员表）
+
+- **【新功能】新增 `MAIL_RESOLVER=external_db`**：面向「学校已有门户人员库」的场景，邮箱以**校方 `user.mail` 为唯一可信源**，程序不再维护自己的映射表。四态判断：① `uid` 行不存在 → **直接报错**（不推去扫码，否则未在门户登记的人可通过扫码自助入库、绕过门户人员管控）；② `status` 不在白名单（离职/退学）→ 报错；③ 侧表 `sso_state=0` 或 `mail` 为空 → 跳企微 `snsapi_privateinfo` 扫码，取到 `biz_mail` 回写 `user.mail`；④ `mail` 有值 → 校验域名后换企业邮登录链接。`wecom_oauth`（自建映射表）行为完全不变，两套共存。
+- **【数据边界】对校方生产库只读 4 列、只写 1 列**：读 `uid`/`mail`/`status`/`role`，写 `mail`。**不执行任何 DDL**、**绝不 INSERT 新行**（`uid` 由门户业务维护）、**绝不覆盖校方已维护的邮箱**（回写带 `TRIM(mail) = ''` 条件，兼容纯空白值）。启动即探测两张表的必需列与 SELECT 权限，不可用则 fail fast 并指明是哪张表。
+- **【自愈隔离】失效只写独立侧表 `exmail_sso`**：`get_login_url` 账号类错误只把侧表 `sso_state` 置 0 并累加 `fail_count`，**绝不修改 `user.mail` / `user.status`**（人员表是门户生产数据，程序无权因一次登录失败改动它）。侧表用 `INSERT ... ON DUPLICATE KEY UPDATE`——校方批量导入的用户侧表无行，纯 `UPDATE` 会静默影响 0 行导致自愈彻底失效。
+- **【安全】域名白名单改精确匹配**：客户明确只允许 `nfu.edu.cn` 与 `stu.nfu.edu.cn`，故 `external_db` 模式**不做子域后缀匹配**（配 `nfu.edu.cn` 不会放行 `evil.nfu.edu.cn`）；`wecom_oauth` 保持原有后缀匹配语义不变。邮箱长度上限对齐 `user.mail` 的 `varchar(50)`，**前置拦截超长值**——MySQL 非严格模式会静默截断，截断后的地址可能指向他人。表名来自环境变量且会被拼进 SQL，故严格白名单校验（仅字母/数字/下划线、不以数字开头、≤64 字符），非法值拒绝启动。
+- **【可读报错】区分「业务错误」与「系统故障」**：客户要求「中间库无此 uid 直接报错」，原实现对所有失败一律 302 到 `FALLBACK_URL`，用户只看到邮箱登录页、只能反复重试。新增 7 个稳定错误码（`user_not_found`/`account_inactive`/`mail_invalid`/`mail_domain_rejected`/`mail_role_mismatch`/`mail_not_provisioned`/`auth_failed`），业务错误渲染内置错误页（403、`no-store`、无外部资源、全转义）或 302 到校方自建 `ERROR_PAGE_URL`（附带 `code`/`msg`）；系统故障仍 302 兜底、详情只写日志。错误页**不回显** uid、邮箱、数据库地址、SQL。
+- **【并发安全】回写竞态以校方值为准**：扫码期间校方并发填上了邮箱时（`RowsAffected=0`），重新读取并以校方值为准，绝不用自己刚取到的 `biz_mail` 继续（校方可能已作废该邮箱）；校方值若为非法域名同样拒绝，不借 `biz_mail` 绕过白名单。
+- **【重构】OAuth 链路抽出 `oauthAPI`**：`wecom_oauth` 与 `external_db` 共用同一套「取 token → code 换身份 → ticket 换 `biz_mail`」实现，避免安全逻辑（token 缓存、身份绑定校验）出现两份、日后修一处漏一处。`wecom_oauth` 行为不变，69 个既有用例全绿。
+- **【键的区分】查库键 = CAS uid，身份校验键 = 模板渲染的 userid**：两者在模板非 `{uid}` 时不同，混用会把邮箱写到错误的行上。`external_db` 严格分离。
+- **【配置】** 新增 `EXT_DB_DSN`（**不要求 `parseTime`**——本模式不读任何 DATETIME 列，强制要求反而会让校方按常规习惯写的 DSN 被无故拒绝）、`EXT_USER_TABLE`、`EXT_SSO_TABLE`、`EXT_ALLOWED_STATUS`、`EXT_MAIL_ALLOW_DOMAINS`（必填）、`EXT_ROLE_DOMAIN_MAP`（可选身份-域名交叉校验）、`EXT_MAIL_MAX_LEN`、`EXT_TRACK_LAST_CHECK`（默认关，避免每次登录都写校方生产库）、`ERROR_PAGE_URL`。
+- **【文档】新增 `docs/05-中间库接入.md`**：面向校方 DBA，含流程图、侧表 DDL、列级授权 SQL（`SELECT(uid,mail,status,role)` + `UPDATE(mail)`，使程序在权限层面碰不到 `id_card`/`phone`）、错误码表、运维要点、常见问题。`.env.example` 增「校方中间库专用」段；`make check-env` 识别新模式（十个分支已实测）。
+- **【测试】** 新增 56 个用例（总数 69 → 125，覆盖率 82.8% → 83.5%）：`external_store_test.go` 用零依赖假驱动断言**真实 SQL 文本**（LEFT JOIN、只填空条件、不含 `SELECT *`、不触碰敏感列、失效只写侧表、upsert 形态、参数顺序）；`external_test.go` 覆盖四态分支、精确域名匹配、长度边界、身份-域名交叉校验、并发回写三种竞态、身份不匹配不落库、DB 故障不触发授权、错误页不泄露。存储层覆盖率由 0% 提升至 85~100%。三处关键安全断言（`TRIM` 只填空、`LEFT JOIN`、失效只写侧表）均做「临时破坏 → 测试变红 → 恢复」反向验证。`gofmt`/`vet`/`-race`/`staticcheck` 全部干净。
+
 ## v3.5.1 — 交付前阻断项修复：DSN 强制 parseTime、就绪探测、配置模板补全
 
 - **【阻断修复】`MYSQL_DSN` 强制 `parseTime=true`**：`loadConfig` 现用 MySQL 驱动自身解析 DSN，格式非法或未开启 `parseTime` 一律拒绝启动（fail fast）。背景：映射表 `updated_at` 是 DATETIME，驱动默认返回字节流，`Lookup` 扫描进 `time.Time` 必然报错，会导致**所有登录失败并兜底**，而日志只有一句「查询邮箱映射失败」，运维几乎无法定位。错误信息不回显 DSN（含密码）。同时记录 DSN 的 `loc`，在启用 `WXWORK_MAPPING_TTL_DAYS>0` 时输出时区一致性告警。

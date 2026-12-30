@@ -11,6 +11,8 @@
 **适用场景**：任何使用 CAS 统一身份认证、并使用腾讯企业邮（或企业微信「企业邮箱」）的学校。每所学校下载本项目后，在**自己的一台服务器**上用 `docker compose` 独立部署一个实例，只需改 `.env`、不需要改代码。
 
 > **企业微信前提**：邮箱/企业邮箱（`biz_mail`）等敏感字段**一律需成员 OAuth2 授权**——早期官方公告曾豁免 2022-06-20 之前创建的存量自建应用，但实测（2026-12）存量应用同样无法通过通讯录 `user/get` 取到（表现为 `errcode=0` 但字段为空，成员资料页仍显示有邮箱）。因此默认且唯一可行的企微路线是 **`MAIL_RESOLVER=wecom_oauth`（方案 C：OAuth2 成员授权 + MySQL 映射，新建自建应用即可用，成员首次点一次「同意」后长期无感）**；`wecom` 通讯录模式已失效、仅保留历史兼容（启动告警）。不希望成员手工授权的学校可改用其他 `MailResolver` 数据源（CAS 属性、LDAP 等），详见 [配置参考](docs/00-配置参考.md)。
+>
+> **学校已有门户人员库？** 用 **`MAIL_RESOLVER=external_db`**：邮箱以校方 `user.mail` 为准，程序只读 `uid`/`mail`/`status`/`role` 四列、只回写 `mail` 一列，**不建表、不插行、不覆盖校方已维护的邮箱**；成员未登记邮箱时才跳企微扫码并回写。建表与列级授权 SQL 见 [中间库接入指南](docs/05-中间库接入.md)。
 
 ## 核心特性
 
@@ -69,7 +71,11 @@ mailcas-go/
 ├── resolver.go           # MailResolver 接口与映射来源工厂（可插拔）
 ├── wecom.go              # wecomResolver：通讯录 gettoken + user/get（已失效，仅保留兼容）
 ├── wecom_oauth.go        # wecomOAuthResolver：方案 C OAuth2 授权 + state 防重放 + 自愈
+├── oauth_api.go          # OAuth2 公共链路（取 token / code 换身份 / ticket 换 biz_mail），两个来源层共用
 ├── mapping_store.go      # MySQL 映射存储（exmail_mapping，启动自动建表）
+├── external_store.go     # 校方中间库存储（只读 4 列、只写 1 列，不执行任何 DDL）
+├── external_resolver.go  # externalDBResolver：四态判断 + 精确域名白名单 + 只填空回写
+├── errorpage.go          # 业务错误码与可读错误页（不回显任何敏感信息）
 ├── cas.go                # CAS 2.0 ST 票据校验（XML）
 ├── exmail.go             # 腾讯企业邮：gettoken + get_login_url
 ├── httpclient.go         # 带超时与 TLS 校验的 HTTP 客户端

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,8 +18,8 @@ const defaultWecomAuthorizeBase = "https://open.weixin.qq.com"
 
 // 授权流程的哨兵错误，供 handler 区分日志/指标语义。
 var (
-	// errNeedAuthorization 表示映射未命中（或已过期/已失效），需把浏览器
-	// 重定向到企微授权页。这不是失败，而是方案 C 的第②层「静默授权」。
+	// errNeedAuthorization 表示需要把浏览器重定向到企微授权页。
+	// 这不是失败，而是「静默授权」分支。
 	errNeedAuthorization = errors.New("邮箱映射需要企业微信授权")
 	// errStateInvalid：state 缺失/过期/已被消费（重放）。
 	errStateInvalid = errors.New("授权 state 无效或已过期（可能为重放请求）")
@@ -46,9 +45,12 @@ type authorizationResolver interface {
 	// InvalidateMapping 在目标侧 get_login_url 失败后按错误码分类自愈：
 	// 仅账号类业务错误才失效映射（返回 true），网络/限流/token 类错误不清。
 	InvalidateMapping(ctx context.Context, uid string, loginErr error) bool
+	// MarkLoginSuccess 在成功换取登录链接后记录一次成功（可选实现）。
+	// 失败只记日志，绝不影响已经成功的跳转。
+	MarkLoginSuccess(ctx context.Context, uid string)
 }
 
-// wecomOAuthResolver 是方案 C（snsapi_privateinfo 手工授权）的来源层实现：
+// wecomOAuthResolver 是方案 C（snsapi_privateinfo 手工授权 + 自建映射表）的来源层实现：
 //
 //	查 MySQL 映射 -> 命中直接返回 biz_mail（无感）
 //	             -> 未命中返回 errNeedAuthorization，主流程 302 授权页
@@ -58,21 +60,28 @@ type authorizationResolver interface {
 // 2022-06-20 前的存量应用实测同样不行），本实现是当前唯一可行的企微邮箱来源：
 // 新建自建应用即可用，但每个成员首次需点一次「同意」（双授权原则：
 // 管理员勾选邮箱敏感字段 + 成员本人确认，两者都满足才返回 biz_mail）。
+//
+// 若学校提供现成中间库，请改用 MAIL_RESOLVER=external_db（见 external_resolver.go）。
 type wecomOAuthResolver struct {
-	client        *http.Client
-	cfg           *Config
-	cache         *tokenCache // 企微应用 token 独立缓存（与通讯录/企业邮 token 不混用）
-	store         mappingStore
-	states        *oauthStateStore
-	apiBase       string // 默认 defaultWecomAPIBase（含 /cgi-bin），测试可注入 httptest
-	authorizeBase string // 默认 defaultWecomAuthorizeBase，测试可注入 httptest
-	logger        *slog.Logger
+	*oauthAPI
+	store  mappingStore
+	states *oauthStateStore
 }
 
-// expectedUserID 按 WXWORK_USERID_TEMPLATE 把 CAS 工号渲染为企微 userid。
-// 方案 C 的前提是二者一致（默认模板 {uid}）；模板非平凡时以渲染值为准。
-func (r *wecomOAuthResolver) expectedUserID(uid string) string {
-	return strings.ReplaceAll(r.cfg.WecomUserIDTemplate, "{uid}", uid)
+// newWecomOAuthResolver 构造方案 C 来源层。
+func newWecomOAuthResolver(client *http.Client, cfg *Config, store mappingStore, logger *slog.Logger) *wecomOAuthResolver {
+	return &wecomOAuthResolver{
+		oauthAPI: &oauthAPI{
+			client:        client,
+			cfg:           cfg,
+			cache:         &tokenCache{},
+			apiBase:       cfg.WecomAPIBase,
+			authorizeBase: cfg.WecomAuthorizeBase,
+			logger:        logger,
+		},
+		store:  store,
+		states: newOAuthStateStore(cfg.WecomStateTTL, 10000),
+	}
 }
 
 // Resolve 实现 MailResolver 接口：查映射表，命中返回，未命中要求授权。
@@ -108,43 +117,14 @@ func (r *wecomOAuthResolver) AuthorizationRedirect(_ context.Context, uid string
 // CompleteAuthorization 实现 authorizationResolver：在一次请求内同步完成
 // state 校验 -> code 换身份 -> ticket 换详情 -> 校验落库。
 //
-// 安全约束（缺一不可）：
-//  1. state 一次性消费，防 CSRF / 授权注入 / 重放；
-//  2. 企微返回的 userid 必须与 state 绑定的 CAS 账号（按模板渲染）一致，
-//     防止把他人 biz_mail 绑到当前会话；
-//  3. user_ticket 官方有效期 1800 秒，但本实现不落盘、不缓存、不延迟使用；
-//  4. biz_mail 落库前做格式与域名白名单校验，防个人邮箱/异常值入库；
-//  5. 全程错误信息不含 code / ticket / token / 完整邮箱。
+// 安全约束见 oauthAPI.consumeStateAndFetch；本方法额外负责：
+// biz_mail 落库前做格式与域名白名单校验，防个人邮箱/异常值入库。
 func (r *wecomOAuthResolver) CompleteAuthorization(ctx context.Context, req *http.Request) (string, MailInfo, error) {
 	q := req.URL.Query()
-	state, code := q.Get("state"), q.Get("code")
-	if state == "" || code == "" {
-		return "", MailInfo{}, errStateInvalid
-	}
-	uid, ok := r.states.consume(state)
-	if !ok {
-		return "", MailInfo{}, errStateInvalid
-	}
-
-	userid, ticket, err := r.exchangeCode(ctx, code)
+	uid, bizMail, err := r.consumeStateAndFetch(ctx, r.states, q.Get("state"), q.Get("code"))
 	if err != nil {
 		return uid, MailInfo{}, err
 	}
-	if userid == "" {
-		return uid, MailInfo{}, fmt.Errorf("企业微信未返回 userid：成员可能不在应用可见范围内")
-	}
-	if !strings.EqualFold(userid, r.expectedUserID(uid)) {
-		return uid, MailInfo{}, errIdentityMismatch
-	}
-	if ticket == "" {
-		return uid, MailInfo{}, fmt.Errorf("未拿到 user_ticket：请确认 scope=snsapi_privateinfo 且 agentid 配置正确")
-	}
-
-	bizMail, err := r.userDetail(ctx, ticket)
-	if err != nil {
-		return uid, MailInfo{}, err
-	}
-	bizMail = strings.TrimSpace(bizMail)
 	if bizMail == "" {
 		return uid, MailInfo{}, errBizMailEmpty
 	}
@@ -167,11 +147,7 @@ func (r *wecomOAuthResolver) CompleteAuthorization(ctx context.Context, req *htt
 //   - 非业务错误（网络超时/连接失败等，错误不是 *exmailAPIError）；
 //   - 全局/瞬时错误码：系统繁忙、token/secret 类、无权限、可信 IP、频率限制。
 func (r *wecomOAuthResolver) InvalidateMapping(ctx context.Context, uid string, loginErr error) bool {
-	var apiErr *exmailAPIError
-	if !errors.As(loginErr, &apiErr) {
-		return false
-	}
-	if isTransientExmailErr(apiErr.ErrCode) {
+	if !isAccountClassExmailErr(loginErr) {
 		return false
 	}
 	if err := r.store.Invalidate(ctx, r.expectedUserID(uid)); err != nil {
@@ -181,6 +157,22 @@ func (r *wecomOAuthResolver) InvalidateMapping(ctx context.Context, uid string, 
 		return false
 	}
 	return true
+}
+
+// MarkLoginSuccess 方案 C 无需额外记录（映射表已有 updated_at）。
+func (r *wecomOAuthResolver) MarkLoginSuccess(context.Context, string) {}
+
+// isAccountClassExmailErr 判断企业邮错误是否属于「账号类业务错误」。
+//
+// 只有这类错误才说明映射里的邮箱本身失效了，可以触发自愈重新授权；
+// 全局/瞬时错误（系统繁忙、token/secret、无权限、可信 IP、限流）不清映射，
+// 否则一次网络抖动就会放大成全员授权风暴。
+func isAccountClassExmailErr(loginErr error) bool {
+	var apiErr *exmailAPIError
+	if !errors.As(loginErr, &apiErr) {
+		return false
+	}
+	return !isTransientExmailErr(apiErr.ErrCode)
 }
 
 // isTransientExmailErr 判断企业邮错误码是否属于「全局/瞬时」类（不应清映射）。
@@ -200,6 +192,10 @@ func isTransientExmailErr(errcode int) bool {
 
 // validBizMail 校验 biz_mail 可入库：长度、单一 @、无空白、域名白名单（可选）。
 // 白名单为空时只做基本格式校验（启动时会告警提示配置学校域名）。
+//
+// 注意：本函数用于 wecom_oauth（自建映射表）模式，域名匹配为「等于或子域后缀」。
+// external_db（校方中间库）模式使用 validExternalMail，要求精确匹配，
+// 因为客户明确只允许两个固定域名。
 func validBizMail(mail string, allowDomains []string) bool {
 	if len(mail) > 128 || strings.Count(mail, "@") != 1 {
 		return false
@@ -228,7 +224,7 @@ func validBizMail(mail string, allowDomains []string) bool {
 }
 
 // ----------------------------------------------------------------------------
-// 企微 OAuth2 接口调用
+// 企微 OAuth2 接口响应类型（由 oauth_api.go 使用）
 // ----------------------------------------------------------------------------
 
 type wecomOAuthTokenResp struct {
@@ -262,116 +258,6 @@ type wecomOAuthAPIError struct {
 func (e *wecomOAuthAPIError) Error() string {
 	return fmt.Sprintf("企业微信 %s 失败 errcode=%d errmsg=%s（%s）",
 		e.Op, e.ErrCode, e.ErrMsg, wecomErrHint(e.ErrCode))
-}
-
-// accessToken 获取并缓存企微应用 access_token（gettoken）。
-// stale 语义与通讯录版一致：非空表示要求换取「不同于 stale」的新 token。
-func (r *wecomOAuthResolver) accessToken(ctx context.Context, stale string) (string, error) {
-	if stale == "" {
-		if t := r.cache.get(); t != "" {
-			return t, nil
-		}
-	}
-	unlock := r.cache.lockRefresh()
-	defer unlock()
-	if t := r.cache.get(); t != "" && t != stale {
-		return t, nil
-	}
-
-	u := buildURL(r.apiBase, "/gettoken", map[string]string{
-		"corpid":     r.cfg.WecomCorpID,
-		"corpsecret": r.cfg.WecomSecret,
-	})
-	var resp wecomOAuthTokenResp
-	if err := getJSON(ctx, r.client, u, &resp); err != nil {
-		return "", fmt.Errorf("企微 gettoken: %w", err)
-	}
-	if resp.ErrCode != 0 || resp.AccessToken == "" {
-		return "", &wecomOAuthAPIError{Op: "gettoken", ErrCode: resp.ErrCode, ErrMsg: resp.ErrMsg}
-	}
-	ttl := time.Duration(resp.ExpiresIn)*time.Second - r.cfg.TokenCacheSkew
-	if ttl < 60*time.Second {
-		ttl = 60 * time.Second
-	}
-	r.cache.set(resp.AccessToken, ttl)
-	return resp.AccessToken, nil
-}
-
-// exchangeCode 用回调 code 换 userid + user_ticket（auth/getuserinfo）。
-// code 一次性、5 分钟有效；token 失效自动刷新重试一次。
-func (r *wecomOAuthResolver) exchangeCode(ctx context.Context, code string) (userid, userTicket string, err error) {
-	var stale string
-	for attempt := 0; attempt < 2; attempt++ {
-		token, err := r.accessToken(ctx, stale)
-		if err != nil {
-			return "", "", err
-		}
-		u := buildURL(r.apiBase, "/auth/getuserinfo", map[string]string{
-			"access_token": token,
-			"code":         code,
-		})
-		var resp wecomUserInfoResp
-		if err := getJSON(ctx, r.client, u, &resp); err != nil {
-			return "", "", fmt.Errorf("企微 getuserinfo: %w", err)
-		}
-		if resp.ErrCode == 0 {
-			return resp.UserID, resp.UserTicket, nil
-		}
-		if isTokenExpired(resp.ErrCode) && attempt == 0 {
-			stale = token
-			continue
-		}
-		return "", "", &wecomOAuthAPIError{Op: "getuserinfo", ErrCode: resp.ErrCode, ErrMsg: resp.ErrMsg}
-	}
-	return "", "", fmt.Errorf("企微 getuserinfo: token 刷新重试后仍失败")
-}
-
-// userDetail 用 user_ticket 换成员敏感字段（auth/getuserdetail），只取 biz_mail。
-// biz_mail 为空不在此报错，由 CompleteAuthorization 按「未开通企业邮箱」降级。
-func (r *wecomOAuthResolver) userDetail(ctx context.Context, ticket string) (bizMail string, err error) {
-	var stale string
-	for attempt := 0; attempt < 2; attempt++ {
-		token, err := r.accessToken(ctx, stale)
-		if err != nil {
-			return "", err
-		}
-		u := buildURL(r.apiBase, "/auth/getuserdetail", map[string]string{
-			"access_token": token,
-		})
-		var resp wecomUserDetailResp
-		if err := postJSON(ctx, r.client, u, map[string]string{"user_ticket": ticket}, &resp); err != nil {
-			return "", fmt.Errorf("企微 getuserdetail: %w", err)
-		}
-		if resp.ErrCode == 0 {
-			return resp.BizMail, nil
-		}
-		if isTokenExpired(resp.ErrCode) && attempt == 0 {
-			stale = token
-			continue
-		}
-		return "", &wecomOAuthAPIError{Op: "getuserdetail", ErrCode: resp.ErrCode, ErrMsg: resp.ErrMsg}
-	}
-	return "", fmt.Errorf("企微 getuserdetail: token 刷新重试后仍失败")
-}
-
-// authorizeURL 构造企微 OAuth2 授权页地址。
-//
-// 要点（缺一即授权失败）：
-//   - scope 必须 snsapi_privateinfo，且该 scope 下 agentid 必填；
-//   - redirect_uri 整体 URL 编码（buildURL 的 q.Encode 已保证）；
-//   - 末尾 #wechat_redirect 是**字面 fragment**，绝不能参与 URL 编码，
-//     否则 PC 企业微信内会报「请在企业微信客户端打开链接」；
-//   - state 为一次性随机值，回调时校验，防 CSRF / 授权注入。
-func (r *wecomOAuthResolver) authorizeURL(redirectURI, state string) string {
-	u := buildURL(r.authorizeBase, "/connect/oauth2/authorize", map[string]string{
-		"appid":         r.cfg.WecomCorpID,
-		"redirect_uri":  redirectURI,
-		"response_type": "code",
-		"scope":         "snsapi_privateinfo",
-		"agentid":       strconv.Itoa(r.cfg.WecomAgentID),
-		"state":         state,
-	})
-	return u + "#wechat_redirect"
 }
 
 // ----------------------------------------------------------------------------
