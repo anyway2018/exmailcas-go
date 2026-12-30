@@ -22,10 +22,17 @@ vet:
 fmt:
 	$(GO) fmt ./...
 
-## 本地运行（需先准备 .env）
+## 本地运行（需先准备 .env；逐行解析注入环境变量，
+## 不用 `. ./.env` 整体 source——DSN 值里的 tcp(...) 括号会被 shell 当语法，
+## 导致该行之后所有变量静默丢失）
 run:
 	@test -f .env || { echo "缺少 .env，请先 cp .env.example .env 并填写真实值"; exit 1; }
-	set -a; . ./.env; set +a; $(GO) run .
+	@set -a; \
+	while IFS='=' read -r k v; do \
+	  case "$$k" in [A-Za-z_]*) export "$$k=$$(printf '%s' "$$v" | tr -d '\r')" ;; esac; \
+	done < .env; \
+	set +a; \
+	$(GO) run .
 
 ## 构建 Docker 镜像（注入版本信息）
 docker-build:

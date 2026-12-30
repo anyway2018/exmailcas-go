@@ -1,5 +1,11 @@
 # 变更记录
 
+## v3.6.4 — 修复 .env 模板段落误导与 make run 加载缺陷（无服务行为变化）
+
+- **【模板修复】`.env.example` 段落归属误导**：`WXWORK_AGENTID` / `WXWORK_CALLBACK_PATH` / `WXWORK_STATE_TTL_SEC` 原放在「方案 C 专用（MAIL_RESOLVER=wecom_oauth 时必填/生效）」段内，但 `external_db` 模式同样强制要求 `WXWORK_AGENTID>0`（config.go 校验，缺失拒绝启动）。学校选 external_db 时按段落标题理解会漏填/注释掉 agentid，导致启动失败。现拆为两段：「企微 OAuth 授权共用（wecom_oauth 与 external_db 均必填/生效）」（agentid、回调路径、state TTL、API 基址、上线前置五项）与「方案 C 专用（仅 wecom_oauth）」（MYSQL_DSN、映射新鲜度、WXWORK_MAIL_ALLOW_DOMAINS），并在 external_db 段头部与 MAIL_RESOLVER 注释中明确：须填共用段、注释掉 MYSQL_DSN、COMPOSE_PROFILES 不含 mysql。程序校验本身无缺陷（fail fast 行为正确），本次仅修模板标注。
+- **【阻断修复】`make run` 的 .env 加载方式**：原 recipe 用 `set -a; . ./.env` 整体 source，DSN 值中的 `tcp(...)` 括号是 shell 语法字符，导致 source 在该行报语法错误并**静默丢失其后所有变量**（EXT_*、EXMAIL_*、FALLBACK_URL 等），表现为莫名其妙的配置缺失报错。改为逐行 `IFS='=' read` 解析导出（跳过注释/空行/非法键名，剔除 CRLF 的 \r），值不再经过 shell 求值。已实测：external_db 夹具下全部变量正确注入，程序走到中间库连接阶段；缺 agentid 时精确报「必须配置 WXWORK_AGENTID」。Docker 部署路径（compose env_file）不受此缺陷影响。
+- **【验证】** check-env recipe 两分支实测（有/无 AGENTID）；新 run recipe 真进程冒烟两分支；`go test`/`go vet` 全绿。模板修正不影响任何 Go 代码与服务行为。
+
 ## v3.6.3 — 新增《交付部署测试指引》（无代码行为变化）
 
 - **【文档】新增 `docs/06-交付部署测试指引.md`**：面向校方与实施方的分阶段交付手册（external_db 模式），共 6 个阶段——① 校方 DBA 建侧表与列级授权（含权限自检 SQL 与回传清单）；② 网络开通与跨机连通性实测（防火墙矩阵、TCP/出网/时间同步检查、连接失败对照表）；③ 程序服务器部署（`.env` 逐项填写、构建启动、healthz/readyz/build_info 基础检查、Nginx/HTTPS）；④ 企微/企业邮/CAS 三方配置核对；⑤ 联调与验收测试（A~E 五类测试账号、T1~T14 端到端用例、X1~X7 跨机专项）；⑥ 上线与回滚。附角色分工、开工前信息收集清单、FAQ 与变量速查附录。
