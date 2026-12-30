@@ -1,5 +1,10 @@
 # 变更记录
 
+## v3.6.5 — 同类缺陷修复：SSL 脚本的 .env 加载（无服务行为变化）
+
+- **【阻断修复】** `scripts/ssl-setup.sh` 与 `scripts/ssl-renew.sh` 存在与 v3.6.4 所修 `make run` 相同的缺陷：`set -a; . ./.env` 整体 source 会被 DSN 值中的 `tcp(...)` 括号触发 shell 语法错误，**静默丢失该行之后所有变量**——而 `TLS_DOMAIN` / `TLS_EMAIL` 恰在模板末尾，导致启用 HTTPS 时脚本误报「未设置 TLS_DOMAIN」。两脚本改为与 Makefile 相同的逐行 `IFS='=' read` 解析导出（跳过注释/空行/非法键名，剔除 CRLF）。已实测：含括号 DSN 的夹具下末尾 TLS 变量完整读取；`bash -n` 语法检查通过。
+- v3.6.4 的 `.env.example` 段落拆分与 `make run` 修复见下条；服务 Go 代码自 v3.6.2 起无任何变化。
+
 ## v3.6.4 — 修复 .env 模板段落误导与 make run 加载缺陷（无服务行为变化）
 
 - **【模板修复】`.env.example` 段落归属误导**：`WXWORK_AGENTID` / `WXWORK_CALLBACK_PATH` / `WXWORK_STATE_TTL_SEC` 原放在「方案 C 专用（MAIL_RESOLVER=wecom_oauth 时必填/生效）」段内，但 `external_db` 模式同样强制要求 `WXWORK_AGENTID>0`（config.go 校验，缺失拒绝启动）。学校选 external_db 时按段落标题理解会漏填/注释掉 agentid，导致启动失败。现拆为两段：「企微 OAuth 授权共用（wecom_oauth 与 external_db 均必填/生效）」（agentid、回调路径、state TTL、API 基址、上线前置五项）与「方案 C 专用（仅 wecom_oauth）」（MYSQL_DSN、映射新鲜度、WXWORK_MAIL_ALLOW_DOMAINS），并在 external_db 段头部与 MAIL_RESOLVER 注释中明确：须填共用段、注释掉 MYSQL_DSN、COMPOSE_PROFILES 不含 mysql。程序校验本身无缺陷（fail fast 行为正确），本次仅修模板标注。

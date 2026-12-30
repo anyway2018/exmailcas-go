@@ -11,7 +11,13 @@ command -v docker >/dev/null 2>&1 || { echo "✗ 未安装 docker" >&2; exit 1; 
 docker compose version >/dev/null 2>&1 || { echo "✗ 需要 Docker Compose v2" >&2; exit 1; }
 [ -f .env ] || { echo "✗ 缺少 .env" >&2; exit 1; }
 
-set -a; . ./.env; set +a
+# 逐行解析导出 .env（同 ssl-setup.sh：避免 DSN 中 tcp(...) 括号导致整体 source
+# 语法错误、其后变量静默丢失）
+set -a
+while IFS='=' read -r k v; do
+  case "$k" in [A-Za-z_]*) export "$k=${v//$'\r'/}" ;; esac
+done < .env
+set +a
 export COMPOSE_PROFILES=tls
 
 echo "==> 执行 certbot renew（webroot）..."

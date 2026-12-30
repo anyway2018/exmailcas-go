@@ -28,7 +28,13 @@ command -v curl >/dev/null 2>&1 || { echo "✗ 未安装 curl" >&2; exit 1; }
 [ -f .env ] || { echo "✗ 缺少 .env，请先 cp .env.example .env 并填写真实值" >&2; exit 1; }
 
 # 2. 读取 .env（含 TLS_DOMAIN / TLS_EMAIL / PUBLIC_BASE_URL / TLS_STAGING）
-set -a; . ./.env; set +a
+# 逐行解析导出，不用 `. ./.env` 整体 source：DSN 值中的 tcp(...) 括号是 shell
+# 语法字符，会在该行报语法错误并静默丢失其后所有变量（TLS_* 恰在模板末尾）。
+set -a
+while IFS='=' read -r k v; do
+  case "$k" in [A-Za-z_]*) export "$k=${v//$'\r'/}" ;; esac
+done < .env
+set +a
 TLS_DOMAIN="${TLS_DOMAIN:-}"
 TLS_EMAIL="${TLS_EMAIL:-}"
 TLS_STAGING="${TLS_STAGING:-false}"
