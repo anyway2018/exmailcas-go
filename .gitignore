@@ -18,3 +18,6 @@ deploy/certs/*
 deploy/certbot-webroot/*
 !deploy/certbot-webroot/.gitkeep
 deploy/nginx/conf.d/10-https.conf
+
+# 忽略 mysql profile 数据目录（含映射表敏感数据，不入库）
+deploy/mysql-data/

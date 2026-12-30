@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -83,7 +84,29 @@ func getJSON(ctx context.Context, client *http.Client, rawURL string, dst interf
 		return fmt.Errorf("构造请求失败: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
+	return doJSONRequest(client, rawURL, req, dst)
+}
 
+// postJSON 发起 JSON POST 请求并把响应解析到 dst。
+// 供企业微信 auth/getuserdetail 等「POST + JSON 请求体」接口使用。
+// payload 可能携带凭据（如 user_ticket），绝不写入错误信息；
+// 出错时仅经 sanitizeReqErr 脱敏 URL（与 getJSON 保持同一安全基线）。
+func postJSON(ctx context.Context, client *http.Client, rawURL string, payload any, dst any) error {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("序列化请求体失败: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("构造请求失败: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	req.Header.Set("Accept", "application/json")
+	return doJSONRequest(client, rawURL, req, dst)
+}
+
+// doJSONRequest 执行请求并读取、解析 JSON 响应，限制响应体大小并脱敏网络错误。
+func doJSONRequest(client *http.Client, rawURL string, req *http.Request, dst any) error {
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("请求失败: %w", sanitizeReqErr(err, rawURL))

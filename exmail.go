@@ -25,6 +25,20 @@ type exmailLoginURLResp struct {
 	LoginURL string `json:"login_url"`
 }
 
+// exmailAPIError 是企业邮接口返回的业务错误（errcode != 0）。
+// 独立成类型供 wecom_oauth 来源层的自愈机制按错误码分类：
+// 账号类错误才失效映射触发重新授权，网络/限流/token 类错误不清映射。
+// 错误信息只含接口名与 errcode/errmsg，不含 token 与一次性链接。
+type exmailAPIError struct {
+	Op      string // 接口名，如 get_login_url
+	ErrCode int
+	ErrMsg  string
+}
+
+func (e *exmailAPIError) Error() string {
+	return fmt.Sprintf("企业邮 %s 失败 errcode=%d errmsg=%s", e.Op, e.ErrCode, e.ErrMsg)
+}
+
 // exmailClient 封装腾讯企业邮 API 调用所需的依赖，避免包级可变全局变量。
 type exmailClient struct {
 	client  *http.Client
@@ -100,7 +114,7 @@ func (e *exmailClient) getLoginURL(ctx context.Context, bizMail string) (string,
 			return resp.LoginURL, nil
 		}
 
-		lastErr = fmt.Errorf("企业邮 get_login_url 失败 errcode=%d errmsg=%s", resp.ErrCode, resp.ErrMsg)
+		lastErr = &exmailAPIError{Op: "get_login_url", ErrCode: resp.ErrCode, ErrMsg: resp.ErrMsg}
 
 		// token 无效/过期：记下被拒绝的 token，下一轮要求换取不同的新 token
 		if isTokenExpired(resp.ErrCode) && attempt == 0 {

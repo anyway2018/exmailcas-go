@@ -39,6 +39,13 @@ func main() {
 	mux.HandleFunc("/healthz", srv.handleHealthz)
 	mux.HandleFunc("/metrics", srv.metrics.handleMetrics)
 
+	// 企微 OAuth2 授权回调（仅 wecom_oauth 模式）。
+	// 必须在登录入口之前注册：LOGIN_PATH="/" 时登录兜底所有未匹配路径，
+	// 显式注册的回调路由优先级更高，不会被吞掉。
+	if cfg.MailResolver == "wecom_oauth" {
+		mux.HandleFunc(cfg.WecomCallbackPath, srv.handleWecomCallback)
+	}
+
 	// 登录入口：LOGIN_PATH 为 "/" 时直接兜底所有未匹配路径；
 	// 否则单独注册 LOGIN_PATH，并把根路径也指向登录入口以兼容直接访问域名。
 	if cfg.LoginPath == "/" {
@@ -103,6 +110,11 @@ func main() {
 	defer cancel()
 	if err := httpServer.Shutdown(ctx); err != nil {
 		logger.Error("优雅关闭超时", "err", err)
+	}
+	if srv.mapping != nil {
+		if err := srv.mapping.Close(); err != nil {
+			logger.Error("关闭映射数据库连接失败", "err", err)
+		}
 	}
 	logger.Info("mailcas-go 已停止")
 }

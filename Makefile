@@ -6,7 +6,7 @@ VERSION ?= $(shell git describe --tags --always 2>/dev/null || echo dev)
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)
 
-## 编译二进制（纯标准库，零外部依赖，注入版本信息）
+## 编译二进制（注入版本信息；唯一第三方依赖为 MySQL 驱动，wecom_oauth 模式用）
 build:
 	$(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(APP) .
 
@@ -55,6 +55,12 @@ check-env:
 	done
 	@if grep -qE '^([A-Z_]+)=请填写' .env; then echo ".env 中仍有「请填写」占位符，请先填真实值"; exit 1; fi
 	@if grep -qE '^(WXWORK_CORPID|EXMAIL_CORPID)=ww_xxxx' .env; then echo ".env 中 corpid 仍为占位符 ww_xxxxxxxxxxxx，请填写真实 corpid"; exit 1; fi
+	@if grep -qE '^MAIL_RESOLVER=wecom_oauth' .env; then \
+	  for k in MYSQL_DSN WXWORK_AGENTID; do \
+	    grep -qE "^$$k=.+" .env || { echo "wecom_oauth 模式缺少必填项 $$k"; exit 1; }; \
+	  done; \
+	  if grep -qE '^MYSQL_DSN=.*请填写' .env; then echo "MYSQL_DSN 仍含「请填写」占位符"; exit 1; fi; \
+	fi
 	@echo "必填项检查通过"
 
 ## 清理编译产物

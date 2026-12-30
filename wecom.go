@@ -180,6 +180,8 @@ func wecomErrHint(errcode int) string {
 		return "access_token 无效或过期"
 	case 40003:
 		return "无效的 userid，请检查映射模板拼接结果"
+	case 40029:
+		return "无效的 code：code 已过期（5 分钟）或已被使用，或 redirect_uri 域名不在应用可信域名内"
 	default:
 		return "详见企业微信错误码文档 https://open.work.weixin.qq.com/devtool/query"
 	}

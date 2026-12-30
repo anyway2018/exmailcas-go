@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"log/slog"
 	"net/http"
 	"time"
@@ -14,15 +15,31 @@ type server struct {
 	exmail   *exmailClient // 企业邮 API 客户端（含独立 token 缓存）
 	metrics  *metrics
 	logger   *slog.Logger
+	mapping  mappingStore // 邮箱映射库（仅 wecom_oauth 模式），nil 表示未启用，供优雅关闭
 }
 
 func newServer(cfg *Config, logger *slog.Logger) (*server, error) {
 	client := newHTTPClient(cfg.HTTPTimeout)
-	resolver, err := newMailResolver(cfg, client)
+
+	// wecom_oauth（方案 C）：映射库是核心依赖，初始化失败 fail fast 拒绝启动，
+	// 避免带病上线后所有登录都兜底。其他模式不打开任何数据库连接。
+	var store mappingStore
+	if cfg.MailResolver == "wecom_oauth" {
+		var err error
+		store, err = newMySQLMappingStore(cfg.MySQLDSN)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	resolver, err := newMailResolver(cfg, client, store, logger)
 	if err != nil {
+		if store != nil {
+			_ = store.Close()
+		}
 		return nil, err
 	}
-	return &server{
+	srv := &server{
 		cfg:      cfg,
 		client:   client,
 		resolver: resolver,
@@ -34,7 +51,13 @@ func newServer(cfg *Config, logger *slog.Logger) (*server, error) {
 		},
 		metrics: newMetrics(),
 		logger:  logger,
-	}, nil
+		mapping: store,
+	}
+	if cfg.MailResolver == "wecom_oauth" && len(cfg.WecomMailAllowDomains) == 0 {
+		logger.Warn("未配置 WXWORK_MAIL_ALLOW_DOMAINS：biz_mail 仅做基本格式校验，" +
+			"建议配置学校企业邮域名白名单，防止个人邮箱或异常值入库")
+	}
+	return srv, nil
 }
 
 // handleLogin 是核心单点登录入口。
@@ -68,6 +91,20 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	// 第三步：按配置的映射来源，把工号解析为邮箱登录账号
 	info, err := s.resolver.Resolve(ctx, uid)
 	if err != nil {
+		// 方案 C 第②层：映射未命中不是失败，而是把浏览器 302 到企微授权页，
+		// 成员点「同意」后由 /wecom/callback 完成落库并继续登录。
+		if errors.Is(err, errNeedAuthorization) {
+			if ar, ok := s.resolver.(authorizationResolver); ok {
+				authURL, aerr := ar.AuthorizationRedirect(ctx, uid)
+				if aerr == nil {
+					s.logger.Info("redirect to wecom authorization",
+						append(logBase, "uid", uid)...)
+					noStoreRedirect(w, r, authURL)
+					return
+				}
+				err = aerr // 签发 state 失败等，按普通失败兜底
+			}
+		}
 		s.metrics.incFailure("resolve")
 		s.logger.Warn("mail resolve failed",
 			append(logBase, "uid", uid, "err", err, "elapsed_ms", time.Since(start).Milliseconds())...)
@@ -75,7 +112,16 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 第三步半：账号状态校验。企业微信通讯录 status 语义：
+	s.finishLogin(w, r, uid, info, start)
+}
+
+// finishLogin 完成映射之后的公共链路：账号状态校验 -> 换取一次性免密链接 -> 302。
+// 由 handleLogin（映射命中）与 handleWecomCallback（授权成功）共用。
+func (s *server) finishLogin(w http.ResponseWriter, r *http.Request, uid string, info MailInfo, start time.Time) {
+	ctx := r.Context()
+	logBase := []any{"school", s.cfg.SchoolName}
+
+	// 账号状态校验。企业微信通讯录 status 语义：
 	//   1=已激活 2=已禁用 4=未激活 5=退出企业。
 	// 已禁用/已退出成员不允许换取一次性免密链接，直接兜底，避免给失效账号发放登录凭据。
 	// 未激活(4)与未知(0)暂不拦截：部分学校通讯录未回填 status，误拦会导致正常成员无法登录。
@@ -87,21 +133,63 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 第四步：用邮箱账号换取腾讯企业邮一次性免密登录链接
+	// 用邮箱账号换取腾讯企业邮一次性免密登录链接
 	loginURL, err := s.exmail.getLoginURL(ctx, info.Mail)
 	if err != nil {
 		s.metrics.incFailure("get_login_url")
+		// 方案 C 自愈：仅账号类业务错误才失效映射（下次登录重新授权）；
+		// 网络抖动/限流/token 类错误不清映射，避免一次抖动放大成全员授权风暴。
+		if ar, ok := s.resolver.(authorizationResolver); ok && ar.InvalidateMapping(ctx, uid, err) {
+			s.logger.Warn("映射已自愈失效，下次登录将重新授权",
+				append(logBase, "uid", uid)...)
+		}
 		s.logger.Warn("get_login_url failed",
 			append(logBase, "uid", uid, "account_status", info.Status, "err", err, "elapsed_ms", time.Since(start).Milliseconds())...)
 		noStoreRedirect(w, r, s.cfg.FallbackURL)
 		return
 	}
 
-	// 第五步：302 跳转到邮箱（不记录 login_url，其含一次性凭据）
+	// 302 跳转到邮箱（不记录 login_url，其含一次性凭据）
 	s.metrics.incSuccess(time.Since(start).Milliseconds())
 	s.logger.Info("sso success",
 		append(logBase, "uid", uid, "account_status", info.Status, "elapsed_ms", time.Since(start).Milliseconds())...)
 	noStoreRedirect(w, r, loginURL)
+}
+
+// handleWecomCallback 处理企微 OAuth2 授权回调（方案 C 第②层的后半程）。
+//
+// 流程：校验 state（一次性、绑定 CAS 账号）-> code 换 userid+user_ticket ->
+// ticket 换 biz_mail -> 校验身份绑定与邮箱合法性 -> 落 MySQL -> 继续换链接跳转。
+// 全程一次请求内同步完成；任一环节失败 302 到 FALLBACK_URL。
+//
+// 安全说明：本入口与 /login 一样是纯浏览器跳转语义，仅接受 GET / HEAD。
+// 日志不记录 code / user_ticket / biz_mail（均属凭据或个人信息）。
+func (s *server) handleWecomCallback(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ar, ok := s.resolver.(authorizationResolver)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+
+	start := time.Now()
+	uid, info, err := ar.CompleteAuthorization(r.Context(), r)
+	if err != nil {
+		s.metrics.incFailure("wecom_oauth")
+		s.logger.Warn("wecom oauth callback failed",
+			"school", s.cfg.SchoolName, "uid", uid, "err", err,
+			"elapsed_ms", time.Since(start).Milliseconds())
+		noStoreRedirect(w, r, s.cfg.FallbackURL)
+		return
+	}
+	s.logger.Info("wecom oauth authorized",
+		"school", s.cfg.SchoolName, "uid", uid,
+		"elapsed_ms", time.Since(start).Milliseconds())
+	s.finishLogin(w, r, uid, info, start)
 }
 
 // noStoreRedirect 执行 302 跳转并禁止缓存。

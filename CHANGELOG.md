@@ -1,5 +1,17 @@
 # 变更记录
 
+## v3.4.0 — 方案 C：企业微信 OAuth2 成员授权取 biz_mail 落 MySQL（wecom_oauth）
+
+- **【新功能】新增 `MAIL_RESOLVER=wecom_oauth` 映射来源**：按《企业微信授权对接腾讯邮箱SSO开发说明文档》方案 C 实现「一次授权、长期复用、失效自愈」。CAS 校验拿到工号后查 MySQL 映射表 `exmail_mapping`，命中直接换 `login_url` 无感进邮箱；未命中 302 到企微授权页（`scope=snsapi_privateinfo` + `agentid` + 一次性 `state`），成员点「同意」后回调内**同一请求**完成 `getuserinfo(code)` → `getuserdetail(ticket)` → 校验落库 → 换链接跳转。**新建自建应用即可用**，不再依赖 2022-06-20 前的老应用；默认 `wecom` 模式行为完全不变。
+- **【安全】授权回调四重防护**（修正文档 V1.0 参考代码的缺陷）：① `state` 128 位随机、一次性消费、默认 300s 过期、绑定 CAS 工号，防 CSRF/重放；② 企微返回 `userid` 必须与 CAS 账号按模板渲染值一致，防会话混淆/越权拿他人邮箱；③ `biz_mail` 落库前校验格式 + 学校域名白名单（`WXWORK_MAIL_ALLOW_DOMAINS`）；④ 全程日志/错误不含 code、user_ticket、access_token、完整邮箱。
+- **【自愈】分类失效而非「报错即清」**：`get_login_url` 仅**账号类业务错误**才把映射置 `status=0` 触发重新授权；网络抖动/限流/token/权限类错误（-1/40001/40014/42001/60011/60020/45009/45033）不清映射，避免一次抖动放大成全员授权风暴。数据库查询失败同样走兜底而非强制重新授权。
+- **【数据层】MySQL 为唯一可信源，不引入 Redis**：启动自动建表（`IF NOT EXISTS`）、连不上 fail fast 拒绝启动；表结构修正文档 V1.0：删除与 UNIQUE 重复的 `idx_userid`、不存姓名（额外 PII）、增加 `updated_at`；`INSERT ... ON DUPLICATE KEY UPDATE` 保证并发授权幂等且保留首次授权时间。可选 `WXWORK_MAPPING_TTL_DAYS` 映射新鲜度检查兜住邮箱变更/离职。唯一第三方依赖 `go-sql-driver/mysql`（纯 Go），默认 wecom 模式不打开任何数据库连接。
+- **【运维】compose 新增可选 `mysql` profile**（`COMPOSE_PROFILES=mysql`，mysql:8.4，数据落 `./deploy/mysql-data`，端口仅映射宿主机回环）；`make check-env` 对 wecom_oauth 模式追加 `MYSQL_DSN`/`WXWORK_AGENTID` 必填检查；`/metrics` 新增 `mailcas_sso_failure_total{stage="wecom_oauth"}`；优雅退出关闭连接池。
+- **【构建链】Go 1.21 → 1.25+（MySQL 驱动要求），CI/Dockerfile 升至 Go 1.27 / Alpine 3.24**（原 Go 1.23 与 Alpine 3.20 均已 EOL）；Dockerfile 增加 `go.sum` 与 `go mod download` 缓存层。
+- **【测试】新增 30+ 用例**：httptest 一体 mock（CAS+企微+企业邮）端到端、state 重放/过期/缺失、身份不匹配、biz_mail 空/域名非法、token 失效自动重试、自愈分类（账号类清/瞬时类不清）、数据库故障不强制重授权、映射超龄重授权、回调方法限制、state 容量上限、配置 fail-fast；SQL 层用零依赖假驱动覆盖真实语句与参数。三处安全机制均做「临时移除 → 测试变红 → 恢复」反向验证。`govulncheck` 无漏洞、`staticcheck` 干净。
+- **【文档】docs/00 新增「方案 C」专节**（流程/双授权/企微客户端内打开约束/多实例会话保持/合规/覆盖率正确 SQL 口径）；docs/03 新增 C1~C11 附加验收清单与 9 条附加验收用例；`.env.example` 增补方案 C 配置段与上线前置说明。
+- **【已知约束】**授权页只能在企业微信客户端内打开（PC 企微工作台/手机企微），外部浏览器会提示「请在企业微信客户端打开链接」——门户入口建议放企微工作台；state 在进程内存，多实例部署需会话保持；`user_ticket` 官方有效期 1800 秒（文档 V1.0「极短且仅一次」表述有误，一次性的是 code），本实现仍按同一请求内立即使用处理。
+
 ## v3.3.1 — 修正企业微信 `biz_mail` 读取限制说明与空字段诊断
 
 - **【排障】空字段报错不再武断归因于成员未设置**：`user/get` 返回 `errcode=0` 但 `biz_mail`/`email` 为空时，错误信息现在同时提示「成员未设置」与「自建应用创建于 2022-06-20 之后，企业微信不再通过该接口返回邮箱/企业邮箱等敏感字段」两种可能，并附官方文档链接；`48009` 的提示也补充了同一限制。新增 `TestWecomResolverEmptyMailFieldHint` 锁定该提示。

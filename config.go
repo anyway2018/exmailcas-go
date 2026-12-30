@@ -23,12 +23,23 @@ type Config struct {
 	CASLoginPath    string // CAS 登录路径，如 "/login" 或 "/cas/login"
 	CASValidatePath string // CAS 票据校验路径，如 "/serviceValidate" 或 "/cas/serviceValidate"
 
-	MailResolver string // 工号->邮箱映射来源，当前支持 "wecom"（企业微信通讯录）
+	MailResolver string // 工号->邮箱映射来源：wecom（通讯录 user/get）/ wecom_oauth（OAuth2 成员授权，方案 C）
 
 	WecomCorpID         string // 企业微信 corpid
-	WecomSecret         string // 企业微信 secret（建议用「自建应用」secret，见下方说明）
+	WecomSecret         string // 企业微信自建应用 secret（wecom 模式读通讯录 / wecom_oauth 模式调 OAuth 接口）
 	WecomUserIDTemplate string // 工号到企业微信 userid 的模板，'{uid}' 代表 CAS 工号
-	WecomMailField      string // 从通讯录成员取哪个邮箱字段：biz_mail / email
+	WecomMailField      string // 从通讯录成员取哪个邮箱字段：biz_mail / email（仅 wecom 模式）
+
+	// ---- 以下仅 MAIL_RESOLVER=wecom_oauth（方案 C）使用 ----
+
+	WecomAgentID          int           // 自建应用 agentid（snsapi_privateinfo 下必填）
+	MySQLDSN              string        // 映射库 DSN，如 user:pass@tcp(host:3306)/mailcas?parseTime=true（绝不写入日志）
+	WecomCallbackPath     string        // OAuth 回调路由，默认 /wecom/callback
+	WecomStateTTL         time.Duration // 授权 state 有效期（一次性），默认 300s
+	WecomMappingTTL       time.Duration // 映射新鲜度：超龄重新授权；0 = 不过期（靠自愈机制）
+	WecomMailAllowDomains []string      // biz_mail 域名白名单（学校企业邮域名），空 = 仅基本格式校验并告警
+	WecomAPIBase          string        // 企微 API 基址，默认 https://qyapi.weixin.qq.com/cgi-bin（测试可注入）
+	WecomAuthorizeBase    string        // 授权页基址，默认 https://open.weixin.qq.com（测试可注入）
 
 	ExmailCorpID string // 腾讯企业邮 corpid
 	ExmailSecret string // 企业邮 login_secret（用于 get_login_url）
@@ -55,22 +66,26 @@ func (c *Config) casLoginRedirect() string {
 // 任何必填项缺失或非法值都会返回错误，调用方据此 fail fast 拒绝启动。
 func loadConfig() (*Config, error) {
 	cfg := &Config{
-		SchoolName:          getEnv("SCHOOL_NAME", ""),
-		ListenAddr:          getEnv("LISTEN_ADDR", ":8080"),
-		PublicBaseURL:       strings.TrimRight(getEnv("PUBLIC_BASE_URL", ""), "/"),
-		LoginPath:           normalizePath(getEnv("LOGIN_PATH", "/login")),
-		CASBaseURL:          strings.TrimRight(getEnv("CAS_BASE_URL", ""), "/"),
-		CASLoginPath:        normalizePath(getEnv("CAS_LOGIN_PATH", "/login")),
-		CASValidatePath:     normalizePath(getEnv("CAS_VALIDATE_PATH", "/serviceValidate")),
-		MailResolver:        strings.ToLower(getEnv("MAIL_RESOLVER", "wecom")),
-		WecomCorpID:         getEnv("WXWORK_CORPID", ""),
-		WecomSecret:         getEnv("WXWORK_CONTACT_SECRET", ""),
-		WecomUserIDTemplate: getEnv("WXWORK_USERID_TEMPLATE", "{uid}"),
-		WecomMailField:      strings.ToLower(getEnv("WXWORK_MAIL_FIELD", "biz_mail")),
-		ExmailCorpID:        getEnv("EXMAIL_CORPID", ""),
-		ExmailSecret:        getEnv("EXMAIL_LOGIN_SECRET", ""),
-		FallbackURL:         getEnv("FALLBACK_URL", ""),
-		LogLevel:            strings.ToLower(getEnv("LOG_LEVEL", "info")),
+		SchoolName:            getEnv("SCHOOL_NAME", ""),
+		ListenAddr:            getEnv("LISTEN_ADDR", ":8080"),
+		PublicBaseURL:         strings.TrimRight(getEnv("PUBLIC_BASE_URL", ""), "/"),
+		LoginPath:             normalizePath(getEnv("LOGIN_PATH", "/login")),
+		CASBaseURL:            strings.TrimRight(getEnv("CAS_BASE_URL", ""), "/"),
+		CASLoginPath:          normalizePath(getEnv("CAS_LOGIN_PATH", "/login")),
+		CASValidatePath:       normalizePath(getEnv("CAS_VALIDATE_PATH", "/serviceValidate")),
+		MailResolver:          strings.ToLower(getEnv("MAIL_RESOLVER", "wecom")),
+		WecomCorpID:           getEnv("WXWORK_CORPID", ""),
+		WecomSecret:           getEnv("WXWORK_CONTACT_SECRET", ""),
+		WecomUserIDTemplate:   getEnv("WXWORK_USERID_TEMPLATE", "{uid}"),
+		WecomMailField:        strings.ToLower(getEnv("WXWORK_MAIL_FIELD", "biz_mail")),
+		WecomCallbackPath:     normalizePath(getEnv("WXWORK_CALLBACK_PATH", "/wecom/callback")),
+		WecomAPIBase:          strings.TrimRight(getEnv("WXWORK_API_BASE", defaultWecomAPIBase), "/"),
+		WecomAuthorizeBase:    strings.TrimRight(getEnv("WXWORK_AUTHORIZE_BASE", defaultWecomAuthorizeBase), "/"),
+		WecomMailAllowDomains: parseList(getEnv("WXWORK_MAIL_ALLOW_DOMAINS", "")),
+		ExmailCorpID:          getEnv("EXMAIL_CORPID", ""),
+		ExmailSecret:          getEnv("EXMAIL_LOGIN_SECRET", ""),
+		FallbackURL:           getEnv("FALLBACK_URL", ""),
+		LogLevel:              strings.ToLower(getEnv("LOG_LEVEL", "info")),
 	}
 
 	// 数值项解析
@@ -85,6 +100,28 @@ func loadConfig() (*Config, error) {
 		return nil, fmt.Errorf("HTTP_TIMEOUT_SEC 必须是正整数")
 	}
 	cfg.HTTPTimeout = time.Duration(timeoutSec) * time.Second
+
+	// ---- wecom_oauth（方案 C）相关数值项 ----
+	// agentid 在 snsapi_privateinfo 授权下必填；非 oauth 模式允许不填（0）。
+	agentID, err := strconv.Atoi(getEnv("WXWORK_AGENTID", "0"))
+	if err != nil || agentID < 0 {
+		return nil, fmt.Errorf("WXWORK_AGENTID 必须是非负整数")
+	}
+	cfg.WecomAgentID = agentID
+
+	stateTTLSec, err := strconv.Atoi(getEnv("WXWORK_STATE_TTL_SEC", "300"))
+	if err != nil || stateTTLSec <= 0 {
+		return nil, fmt.Errorf("WXWORK_STATE_TTL_SEC 必须是正整数")
+	}
+	cfg.WecomStateTTL = time.Duration(stateTTLSec) * time.Second
+
+	mappingTTLDays, err := strconv.Atoi(getEnv("WXWORK_MAPPING_TTL_DAYS", "0"))
+	if err != nil || mappingTTLDays < 0 {
+		return nil, fmt.Errorf("WXWORK_MAPPING_TTL_DAYS 必须是非负整数（0 = 映射不过期，靠自愈机制）")
+	}
+	cfg.WecomMappingTTL = time.Duration(mappingTTLDays) * 24 * time.Hour
+
+	cfg.MySQLDSN = getEnv("MYSQL_DSN", "")
 
 	// 必填项校验：缺失则启动失败（fail fast），避免带着空密钥或误连默认学校上线
 	required := map[string]string{
@@ -133,11 +170,37 @@ func loadConfig() (*Config, error) {
 	}
 
 	// 映射来源与字段白名单校验
-	if cfg.MailResolver != "wecom" {
-		return nil, fmt.Errorf("不支持的 MAIL_RESOLVER=%q，当前仅支持 wecom", cfg.MailResolver)
-	}
-	if cfg.WecomMailField != "biz_mail" && cfg.WecomMailField != "email" {
-		return nil, fmt.Errorf("不支持的 WXWORK_MAIL_FIELD=%q，仅支持 biz_mail / email", cfg.WecomMailField)
+	switch cfg.MailResolver {
+	case "wecom":
+		// 通讯录模式：字段白名单生效
+		if cfg.WecomMailField != "biz_mail" && cfg.WecomMailField != "email" {
+			return nil, fmt.Errorf("不支持的 WXWORK_MAIL_FIELD=%q，仅支持 biz_mail / email", cfg.WecomMailField)
+		}
+	case "wecom_oauth":
+		// 方案 C：映射库与 agentid 必填，回调路由不得与既有路由冲突
+		if cfg.MySQLDSN == "" {
+			return nil, fmt.Errorf("MAIL_RESOLVER=wecom_oauth 必须配置 MYSQL_DSN（映射库连接串）")
+		}
+		if cfg.WecomAgentID <= 0 {
+			return nil, fmt.Errorf("MAIL_RESOLVER=wecom_oauth 必须配置 WXWORK_AGENTID（snsapi_privateinfo 授权下 agentid 必填）")
+		}
+		if cfg.WecomCallbackPath == cfg.LoginPath ||
+			cfg.WecomCallbackPath == "/healthz" || cfg.WecomCallbackPath == "/metrics" {
+			return nil, fmt.Errorf("WXWORK_CALLBACK_PATH 不能与 LOGIN_PATH 或内建端点冲突：%s", cfg.WecomCallbackPath)
+		}
+		if err := validateHTTPURL("WXWORK_API_BASE", cfg.WecomAPIBase); err != nil {
+			return nil, err
+		}
+		if err := validateHTTPURL("WXWORK_AUTHORIZE_BASE", cfg.WecomAuthorizeBase); err != nil {
+			return nil, err
+		}
+		for _, h := range cfg.WecomMailAllowDomains {
+			if strings.ContainsAny(h, "/:@ \t") {
+				return nil, fmt.Errorf("WXWORK_MAIL_ALLOW_DOMAINS 只能填域名（不含协议、端口与路径），非法项：%q", h)
+			}
+		}
+	default:
+		return nil, fmt.Errorf("不支持的 MAIL_RESOLVER=%q，仅支持 wecom / wecom_oauth", cfg.MailResolver)
 	}
 	if !strings.Contains(cfg.WecomUserIDTemplate, "{uid}") {
 		return nil, fmt.Errorf("WXWORK_USERID_TEMPLATE 必须包含占位符 {uid}")
@@ -190,9 +253,9 @@ func normalizePath(p string) string {
 }
 
 // summary 返回脱敏后的关键配置摘要，供启动日志核对"是否填对了学校"。
-// 绝不输出任何 secret，corpid 仅显示前后各 4 位。
+// 绝不输出任何 secret 与 MYSQL_DSN（含数据库密码），corpid 仅显示前后各 4 位。
 func (c *Config) summary() []any {
-	return []any{
+	fields := []any{
 		"school", c.SchoolName,
 		"service_url", c.serviceURL(),
 		"cas_login", c.CASBaseURL + c.CASLoginPath,
@@ -207,6 +270,38 @@ func (c *Config) summary() []any {
 		"token_cache_skew", c.TokenCacheSkew.String(),
 		"log_level", c.LogLevel,
 	}
+	if c.MailResolver == "wecom_oauth" {
+		fields = append(fields,
+			"wxwork_agentid", c.WecomAgentID,
+			"wecom_callback", c.WecomCallbackPath,
+			"mysql", "configured", // 只标记已配置，绝不回显 DSN
+			"state_ttl", c.WecomStateTTL.String(),
+			"mapping_ttl", c.WecomMappingTTL.String(),
+		)
+		if len(c.WecomMailAllowDomains) > 0 {
+			fields = append(fields, "mail_allow_domains", strings.Join(c.WecomMailAllowDomains, ","))
+		}
+	}
+	return fields
+}
+
+// parseList 解析逗号分隔的列表（域名白名单等），去空白、去空项、去重（保留顺序）。
+func parseList(s string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, part := range strings.Split(s, ",") {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			continue
+		}
+		key := strings.ToLower(item)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, item)
+	}
+	return out
 }
 
 // maskID 对 corpid 做脱敏，仅保留前后各 4 位，避免完整标识出现在日志中。

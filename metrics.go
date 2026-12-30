@@ -10,12 +10,13 @@ import (
 // metrics 以原子计数记录关键运行指标，供 Prometheus 抓取与告警。
 // 只记录聚合计数，绝不包含 uid、邮箱、token 等任何个体或敏感信息。
 type metrics struct {
-	success       atomic.Int64
-	casFail       atomic.Int64
-	resolveFail   atomic.Int64
-	exmailFail    atomic.Int64
-	durationMS    atomic.Int64 // 成功请求的累计耗时（毫秒）
-	durationCount atomic.Int64
+	success        atomic.Int64
+	casFail        atomic.Int64
+	resolveFail    atomic.Int64
+	exmailFail     atomic.Int64
+	wecomOAuthFail atomic.Int64 // 企微 OAuth 授权回调失败（state 无效/身份不匹配/未开通邮箱等）
+	durationMS     atomic.Int64 // 成功请求的累计耗时（毫秒）
+	durationCount  atomic.Int64
 }
 
 func newMetrics() *metrics { return &metrics{} }
@@ -34,6 +35,8 @@ func (m *metrics) incFailure(stage string) {
 		m.resolveFail.Add(1)
 	case "get_login_url":
 		m.exmailFail.Add(1)
+	case "wecom_oauth":
+		m.wecomOAuthFail.Add(1)
 	}
 }
 
@@ -59,6 +62,7 @@ func (m *metrics) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "mailcas_sso_failure_total{stage=\"cas\"} %d\n", m.casFail.Load())
 	fmt.Fprintf(w, "mailcas_sso_failure_total{stage=\"resolve\"} %d\n", m.resolveFail.Load())
 	fmt.Fprintf(w, "mailcas_sso_failure_total{stage=\"get_login_url\"} %d\n", m.exmailFail.Load())
+	fmt.Fprintf(w, "mailcas_sso_failure_total{stage=\"wecom_oauth\"} %d\n", m.wecomOAuthFail.Load())
 	fmt.Fprintf(w, "# HELP mailcas_sso_duration_ms_avg 成功登录平均耗时（毫秒）\n")
 	fmt.Fprintf(w, "# TYPE mailcas_sso_duration_ms_avg gauge\n")
 	fmt.Fprintf(w, "mailcas_sso_duration_ms_avg %.2f\n", avgMS)
