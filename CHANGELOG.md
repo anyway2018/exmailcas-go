@@ -1,13 +1,31 @@
 # 变更记录
 
+## v3.6.2 — 文档与配置模板补齐（无代码行为变化）
+
+- **【文档】** `docs/00-配置参考.md` 补上 `external_db` 的全部配置项（此前总表与校验规则均无该模式，学校 IT 查配置参考找不到任何说明）：新增 9 个专用变量表、`MAIL_RESOLVER` 枚举、external_db 专项校验规则，以及「方案 C 的变体」流程与差异说明（只读 4 列只写 1 列、精确域名匹配、不做自愈重扫、业务错误不跳兜底页）。
+- **【文档】** `docs/04-运维与故障排查.md`：日志 `msg` 由「共四种」改为按环节列表（补 `wecom oauth callback failed`、`login rejected by business rule` 等）；新增「业务错误页」8 个 `code` 的触发条件与排查；指标补 `wecom_oauth` / `user_error` 两个 stage；修正「任何环节失败都会 302 到 FALLBACK_URL」的表述（业务错误走错误页）；告警建议与就绪探测说明同步。
+- **【文档】** `docs/03-接入验收清单.md` 新增 external_db 附加清单（E1~E9：人员表结构、侧表、列级授权、白名单/状态/身份交叉校验/列宽/错误页/启动自检）与 10 条附加验收用例（未登记邮箱回写、只填空不覆盖、无此人、离职/退学、子域不放行、超长、串号、企业邮侧不可用不自愈、中间库故障、缺 UPDATE 权限拒绝启动）。
+- **【文档】** `docs/02-部署指南.md` 新增「2.2 external_db 模式：对接校方现成中间库」（不需要本节 MySQL 准备，改走校方 DBA 建表与授权）；就绪探测描述由「wecom_oauth 模式」改为「数据库类模式」。
+- **【文档】** `docs/01-开发指南.md` 文件职责表补 `oauth_api.go`/`mapping_store.go`/`external_store.go`/`external_resolver.go`/`errorpage.go` 等新文件与 `handleWecomCallback`/`handleReadyz`，测试清单补外部库相关用例，Go 版本要求由 1.21+ 更正为 1.25+。
+- **【文档】** `README.md` 修正「任一环节失败都 302 到 FALLBACK_URL」（业务错误走可读错误页）、补 `docs/05` 目录与导航；`SECURITY.md` 增「数据最小化」安全基线；`.env.example` 修正 external_db 段中「自愈时只改侧表」的过时描述（现为只累加 `fail_count`、不做自愈重扫）。
+- **【文档】** `CHANGELOG.md` 补回此前缺失的 `v3.6.1` 条目：已发布标签 `v3.6.1` 的修复内容此前被合并在 `v3.6.0` 条目里，导致标签与记录不一致。
+
+## v3.6.1 — 修复 external_db 两处交付阻断缺陷（自愈死循环 / 回写绕过 role 校验）
+
+- **【阻断修复 1｜自愈死循环】** 实测复现：校方库 `mail` 有值但该邮箱在企业邮侧可用性为账号类错误时，旧实现把侧表 `sso_state` 置 0 强制重扫；但本模式回写**只填空不覆盖**，重扫取到的 `biz_mail` 写不进库，流程退回同一个坏值再次失败——用户**每次登录都要扫码且必然失败**。修复：`external_db` 不再置失效，改为 `RecordFailure` 只累加 `fail_count`，并新增可选接口 `loginFailurePresenter` 渲染 `mail_login_rejected` 错误页；瞬时错误（网络/限流/token）既不记失败也不打扰用户。`wecom_oauth` 行为不变（其映射表可 upsert 覆盖，自愈有效）。
+- **【阻断修复 2｜回写绕过 role 交叉校验】** `CompleteAuthorization` 原先用 `validateMail(mail, 0)` 跳过身份-域名校验，启用 `EXT_ROLE_DOMAIN_MAP` 时会把「学生 + 教师域邮箱」**写进校方生产库**且当次登录还成功。修复：回写前先 `Lookup` 取 `role`/`status`，不合规当场拒绝、绝不写库；同时覆盖「授权期间校方删行 / 置为离职」两种时序。
+- **【补强｜启动期写权限探测】** 原 `probeSchema` 只探测 SELECT，文档却声称「权限不足时拒绝启动」；缺 `UPDATE` 时服务能正常启动，但每个 `mail` 为空的用户回写都失败，表现为「个别人一直进不去邮箱」且日志只有一句。补两条 **0 行无害** `UPDATE` 探测（不可能存在的 uid + 赋原值，不改任何数据），缺失则 fail fast 并指明是哪张表、缺哪种权限。侧表 `INSERT` 刻意不探测（需真实插入再回滚，会在门户库留 binlog 与锁开销），由 `docs/05` 交校方确认。
+- **【依赖】** `go mod tidy`：修正 `go.mod` 中 mysql 驱动被误标为 `// indirect`（实为直接依赖），补 `go.sum` 缺失的 `klauspost/compress` 条目。
+- **【测试】** 用例 125 → 131，覆盖率 83.5% → 83.8%：新增死循环回归（连续 4 次登录断言绝不跳授权页）、role 回写拦截、匹配时放行、授权期间删行/离职、写权限 fail fast、探测不改数据。三处关键断言做「破坏 → 变红 → 恢复」反向验证。
+- **【文档】** `docs/05` 自愈章节改写为「不做自愈重扫」并说明根因，错误码表增 `mail_login_rejected`，权限验证 SQL 增写权限项，FAQ 增三条。
+
 ## v3.6.0 — 新增 `external_db` 来源层：对接校方现成中间库（门户人员表）
 
 - **【新功能】新增 `MAIL_RESOLVER=external_db`**：面向「学校已有门户人员库」的场景，邮箱以**校方 `user.mail` 为唯一可信源**，程序不再维护自己的映射表。四态判断：① `uid` 行不存在 → **直接报错**（不推去扫码，否则未在门户登记的人可通过扫码自助入库、绕过门户人员管控）；② `status` 不在白名单（离职/退学）→ 报错；③ 侧表 `sso_state=0` 或 `mail` 为空 → 跳企微 `snsapi_privateinfo` 扫码，取到 `biz_mail` 回写 `user.mail`；④ `mail` 有值 → 校验域名后换企业邮登录链接。`wecom_oauth`（自建映射表）行为完全不变，两套共存。
-- **【数据边界】对校方生产库只读 4 列、只写 1 列**：读 `uid`/`mail`/`status`/`role`，写 `mail`。**不执行任何 DDL**、**绝不 INSERT 新行**（`uid` 由门户业务维护）、**绝不覆盖校方已维护的邮箱**（回写带 `TRIM(mail) = ''` 条件，兼容纯空白值）。启动即探测两张表的必需列、SELECT 权限与 `UPDATE` 权限，不可用则 fail fast 并指明是哪张表、缺哪种权限（写探测用不可能存在的 uid 赋原值，命中 0 行、不改任何数据）。
-- **【不做自愈重扫】换登录链接失败只记失败 + 给可读报错**：`get_login_url` 账号类错误（如库中邮箱在企业邮侧不存在）时，只累加侧表 `fail_count`、**不修改 `sso_state`**，并渲染 `mail_login_rejected` 错误页；**绝不修改 `user.mail` / `user.status`**（人员表是门户生产数据，程序无权因一次登录失败改动它）。**为什么不做「置失效 + 强制重扫」**：本模式回写只填空不覆盖，重扫取到的 `biz_mail` 写不进库，流程会退回同一个坏值再次失败，形成「每次登录都要扫码且必然失败」的死循环。瞬时错误（网络/限流/token）既不记失败也不打扰用户，仍走兜底。侧表用 `INSERT ... ON DUPLICATE KEY UPDATE`——校方批量导入的用户侧表无行，纯 `UPDATE` 会静默影响 0 行导致失败计数永远停在 0。
+- **【数据边界】对校方生产库只读 4 列、只写 1 列**：读 `uid`/`mail`/`status`/`role`，写 `mail`。**不执行任何 DDL**、**绝不 INSERT 新行**（`uid` 由门户业务维护）、**绝不覆盖校方已维护的邮箱**（回写带 `TRIM(mail) = ''` 条件，兼容纯空白值）。启动即探测两张表的必需列与 SELECT 权限，不可用则 fail fast 并指明是哪张表。
+- **【自愈隔离】失效只写独立侧表 `exmail_sso`**：`get_login_url` 账号类错误只把侧表 `sso_state` 置 0 并累加 `fail_count`，**绝不修改 `user.mail` / `user.status`**（人员表是门户生产数据，程序无权因一次登录失败改动它）。侧表用 `INSERT ... ON DUPLICATE KEY UPDATE`——校方批量导入的用户侧表无行，纯 `UPDATE` 会静默影响 0 行导致自愈彻底失效。
 - **【安全】域名白名单改精确匹配**：客户明确只允许 `nfu.edu.cn` 与 `stu.nfu.edu.cn`，故 `external_db` 模式**不做子域后缀匹配**（配 `nfu.edu.cn` 不会放行 `evil.nfu.edu.cn`）；`wecom_oauth` 保持原有后缀匹配语义不变。邮箱长度上限对齐 `user.mail` 的 `varchar(50)`，**前置拦截超长值**——MySQL 非严格模式会静默截断，截断后的地址可能指向他人。表名来自环境变量且会被拼进 SQL，故严格白名单校验（仅字母/数字/下划线、不以数字开头、≤64 字符），非法值拒绝启动。
-- **【可读报错】区分「业务错误」与「系统故障」**：客户要求「中间库无此 uid 直接报错」，原实现对所有失败一律 302 到 `FALLBACK_URL`，用户只看到邮箱登录页、只能反复重试。新增 8 个稳定错误码（`user_not_found`/`account_inactive`/`mail_invalid`/`mail_domain_rejected`/`mail_role_mismatch`/`mail_not_provisioned`/`auth_failed`/`mail_login_rejected`），业务错误渲染内置错误页（403、`no-store`、无外部资源、全转义）或 302 到校方自建 `ERROR_PAGE_URL`（附带 `code`/`msg`）；系统故障仍 302 兜底、详情只写日志。错误页**不回显** uid、邮箱、数据库地址、SQL。新增可选接口 `loginFailurePresenter`，把「换取登录链接失败」也纳入可读报错范围。
-- **【回写前校验】身份-域名交叉校验覆盖回写路径**：回写前先读取该行 `role` 与 `status`，不合规组合**当场拒绝、绝不写进校方库**（写进去就是脏数据，清理成本远高于拒绝）；同时覆盖「授权期间校方删行 / 置为离职」两种时序。
+- **【可读报错】区分「业务错误」与「系统故障」**：客户要求「中间库无此 uid 直接报错」，原实现对所有失败一律 302 到 `FALLBACK_URL`，用户只看到邮箱登录页、只能反复重试。新增 7 个稳定错误码（`user_not_found`/`account_inactive`/`mail_invalid`/`mail_domain_rejected`/`mail_role_mismatch`/`mail_not_provisioned`/`auth_failed`），业务错误渲染内置错误页（403、`no-store`、无外部资源、全转义）或 302 到校方自建 `ERROR_PAGE_URL`（附带 `code`/`msg`）；系统故障仍 302 兜底、详情只写日志。错误页**不回显** uid、邮箱、数据库地址、SQL。
 - **【并发安全】回写竞态以校方值为准**：扫码期间校方并发填上了邮箱时（`RowsAffected=0`），重新读取并以校方值为准，绝不用自己刚取到的 `biz_mail` 继续（校方可能已作废该邮箱）；校方值若为非法域名同样拒绝，不借 `biz_mail` 绕过白名单。
 - **【重构】OAuth 链路抽出 `oauthAPI`**：`wecom_oauth` 与 `external_db` 共用同一套「取 token → code 换身份 → ticket 换 `biz_mail`」实现，避免安全逻辑（token 缓存、身份绑定校验）出现两份、日后修一处漏一处。`wecom_oauth` 行为不变，69 个既有用例全绿。
 - **【键的区分】查库键 = CAS uid，身份校验键 = 模板渲染的 userid**：两者在模板非 `{uid}` 时不同，混用会把邮箱写到错误的行上。`external_db` 严格分离。
