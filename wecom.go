@@ -31,7 +31,11 @@ type wecomUserResp struct {
 }
 
 // wecomResolver 通过企业微信通讯录 API 把 CAS 工号解析为邮箱账号。
-// 适用前提：CAS 工号与企业微信 userid 可按 WXWORK_USERID_TEMPLATE 对应。
+//
+// ⚠ 已失效，仅保留历史兼容：企业微信敏感字段（biz_mail/email 等）一律需成员
+// OAuth2 授权（snsapi_privateinfo，方案 C）。早期官方公告曾豁免 2022-06-20 前
+// 创建的存量自建应用，但实测（2026-12）存量应用同样无法通过 user/get 取到邮箱。
+// 新部署请使用 wecomOAuthResolver（MAIL_RESOLVER=wecom_oauth）。
 type wecomResolver struct {
 	client    *http.Client
 	cfg       *Config
@@ -76,11 +80,11 @@ func (r *wecomResolver) lookupMail(ctx context.Context, userID string) (string, 
 				mail = resp.Email
 			}
 			if strings.TrimSpace(mail) == "" {
-				// 不能直接断言「成员未设置」：企业微信自 2022-06-20 起，
-				// 新创建的自建应用调用 user/get 不再返回邮箱/企业邮箱等敏感字段，
-				// 此时即使成员资料页有企业邮箱，响应里也没有 biz_mail。
+				// 敏感字段（邮箱/企业邮箱等）一律需成员 OAuth2 授权，通讯录 user/get
+				// 不再直接返回——与应用创建时间无关：早期公告豁免的 2022-06-20 前
+				// 存量应用，实测同样取不到。此时成员资料页有企业邮箱也一样为空。
 				return "", resp.ErrCode, fmt.Errorf(
-					"企业微信 user/get 未返回 %s 字段（errcode=0）：可能是成员未设置，或当前自建应用创建于 2022-06-20 之后——企业微信已不再通过该接口向新应用返回邮箱/企业邮箱等敏感字段，详见 https://developer.work.weixin.qq.com/document/path/90196",
+					"企业微信 user/get 未返回 %s 字段（errcode=0）：邮箱/企业邮箱等敏感字段一律需成员 OAuth2 授权（snsapi_privateinfo），通讯录接口不再直接返回（含 2022-06-20 之前创建的存量应用，实测同样取不到）；请改用 MAIL_RESOLVER=wecom_oauth（方案 C：成员授权 + MySQL 映射），详见 https://developer.work.weixin.qq.com/document/path/90196",
 					r.mailField)
 			}
 			return mail, resp.Status, nil
@@ -173,7 +177,7 @@ func wecomErrHint(errcode int) string {
 	case 60020:
 		return "服务器出口 IP 未加入企业微信「企业可信 IP」白名单，请到对应应用/通讯录同步的「企业可信 IP」中配置该 IP"
 	case 48009:
-		return "当前 secret 无通讯录读取权限：通讯录同步 secret 从新增 IP 读通讯录已被企业微信禁用；请改用「自建应用」secret（仅 2022-06-20 前创建的应用可通过 user/get 读取 biz_mail），或改用其他工号→邮箱映射来源"
+		return "当前 secret 无通讯录读取权限：通讯录同步 secret 从新增 IP 读通讯录已被企业微信禁用；请改用「自建应用」secret。注意：biz_mail 等敏感字段一律需成员 OAuth2 授权（新老应用均如此），建议改用 MAIL_RESOLVER=wecom_oauth（方案 C）"
 	case 60111:
 		return "userid 不存在：请检查 WXWORK_USERID_TEMPLATE 映射是否正确、该成员是否在应用可见范围内"
 	case 40001, 40014, 42001:

@@ -23,12 +23,12 @@ type Config struct {
 	CASLoginPath    string // CAS 登录路径，如 "/login" 或 "/cas/login"
 	CASValidatePath string // CAS 票据校验路径，如 "/serviceValidate" 或 "/cas/serviceValidate"
 
-	MailResolver string // 工号->邮箱映射来源：wecom（通讯录 user/get）/ wecom_oauth（OAuth2 成员授权，方案 C）
+	MailResolver string // 工号->邮箱映射来源：wecom_oauth（OAuth2 成员授权，方案 C，默认）/ wecom（通讯录 user/get，已失效仅保留兼容）
 
 	WecomCorpID         string // 企业微信 corpid
-	WecomSecret         string // 企业微信自建应用 secret（wecom 模式读通讯录 / wecom_oauth 模式调 OAuth 接口）
+	WecomSecret         string // 企业微信自建应用 secret（wecom_oauth 模式调 OAuth 接口 / wecom 模式读通讯录）
 	WecomUserIDTemplate string // 工号到企业微信 userid 的模板，'{uid}' 代表 CAS 工号
-	WecomMailField      string // 从通讯录成员取哪个邮箱字段：biz_mail / email（仅 wecom 模式）
+	WecomMailField      string // 从通讯录成员取哪个邮箱字段：biz_mail / email（仅 wecom 模式；该模式已取不到敏感字段）
 
 	// ---- 以下仅 MAIL_RESOLVER=wecom_oauth（方案 C）使用 ----
 
@@ -66,14 +66,16 @@ func (c *Config) casLoginRedirect() string {
 // 任何必填项缺失或非法值都会返回错误，调用方据此 fail fast 拒绝启动。
 func loadConfig() (*Config, error) {
 	cfg := &Config{
-		SchoolName:            getEnv("SCHOOL_NAME", ""),
-		ListenAddr:            getEnv("LISTEN_ADDR", ":8080"),
-		PublicBaseURL:         strings.TrimRight(getEnv("PUBLIC_BASE_URL", ""), "/"),
-		LoginPath:             normalizePath(getEnv("LOGIN_PATH", "/login")),
-		CASBaseURL:            strings.TrimRight(getEnv("CAS_BASE_URL", ""), "/"),
-		CASLoginPath:          normalizePath(getEnv("CAS_LOGIN_PATH", "/login")),
-		CASValidatePath:       normalizePath(getEnv("CAS_VALIDATE_PATH", "/serviceValidate")),
-		MailResolver:          strings.ToLower(getEnv("MAIL_RESOLVER", "wecom")),
+		SchoolName:      getEnv("SCHOOL_NAME", ""),
+		ListenAddr:      getEnv("LISTEN_ADDR", ":8080"),
+		PublicBaseURL:   strings.TrimRight(getEnv("PUBLIC_BASE_URL", ""), "/"),
+		LoginPath:       normalizePath(getEnv("LOGIN_PATH", "/login")),
+		CASBaseURL:      strings.TrimRight(getEnv("CAS_BASE_URL", ""), "/"),
+		CASLoginPath:    normalizePath(getEnv("CAS_LOGIN_PATH", "/login")),
+		CASValidatePath: normalizePath(getEnv("CAS_VALIDATE_PATH", "/serviceValidate")),
+		// 默认 wecom_oauth（方案 C）：企业微信敏感字段（biz_mail/email 等）一律需成员
+		// OAuth2 授权，通讯录 user/get 对新老应用均不再返回，wecom 模式已不可用。
+		MailResolver:          strings.ToLower(getEnv("MAIL_RESOLVER", "wecom_oauth")),
 		WecomCorpID:           getEnv("WXWORK_CORPID", ""),
 		WecomSecret:           getEnv("WXWORK_CONTACT_SECRET", ""),
 		WecomUserIDTemplate:   getEnv("WXWORK_USERID_TEMPLATE", "{uid}"),
@@ -172,7 +174,9 @@ func loadConfig() (*Config, error) {
 	// 映射来源与字段白名单校验
 	switch cfg.MailResolver {
 	case "wecom":
-		// 通讯录模式：字段白名单生效
+		// 通讯录模式（已失效，仅保留历史兼容）：字段白名单仍生效。
+		// 敏感字段一律需成员 OAuth2 授权（含 2022-06-20 前创建的存量应用），
+		// 该模式实际取不到邮箱，newServer 会输出弃用告警。
 		if cfg.WecomMailField != "biz_mail" && cfg.WecomMailField != "email" {
 			return nil, fmt.Errorf("不支持的 WXWORK_MAIL_FIELD=%q，仅支持 biz_mail / email", cfg.WecomMailField)
 		}

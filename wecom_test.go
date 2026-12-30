@@ -107,8 +107,9 @@ func TestWecomResolverTokenRefresh(t *testing.T) {
 }
 
 // TestWecomResolverEmptyMailFieldHint 验证「errcode=0 但邮箱字段为空」的报错
-// 不再武断地归因于成员未设置，而是同时提示 2022-06-20 应用创建时间限制。
-// 典型场景：成员资料页显示有企业邮箱，但新自建应用调用 user/get 拿不到 biz_mail。
+// 明确指向「敏感字段一律需成员 OAuth2 授权（含 2022-06-20 前的存量应用）」，
+// 并给出可操作的迁移指引（wecom_oauth），不再归因于「应用过新」或「成员未设置」。
+// 典型场景：成员资料页显示有企业邮箱，但任何自建应用调用 user/get 都拿不到 biz_mail。
 func TestWecomResolverEmptyMailFieldHint(t *testing.T) {
 	apiBase := newWecomTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -130,7 +131,7 @@ func TestWecomResolverEmptyMailFieldHint(t *testing.T) {
 	if err == nil {
 		t.Fatal("邮箱字段为空时应返回错误")
 	}
-	for _, want := range []string{"biz_mail", "成员未设置", "2022-06-20", "user/get"} {
+	for _, want := range []string{"biz_mail", "OAuth2", "wecom_oauth", "2022-06-20", "user/get"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("空字段报错应包含关键词 %q，实际: %s", want, err)
 		}
@@ -155,10 +156,10 @@ func TestIsTokenExpired(t *testing.T) {
 // 因此即使把所有 case 的提示改成一句废话，测试也照样通过（恒真断言）。
 func TestWecomErrHint(t *testing.T) {
 	cases := map[int]string{
-		60020: "企业可信 IP",    // 出口 IP 白名单
-		48009: "2022-06-20", // secret 权限不足，且需提醒新应用读不到 biz_mail
-		60111: "userid 不存在", // 成员不存在/不可见
-		40003: "userid",     // 无效 userid
+		60020: "企业可信 IP",     // 出口 IP 白名单
+		48009: "wecom_oauth", // secret 权限不足，且需提醒敏感字段一律走成员授权（方案 C）
+		60111: "userid 不存在",  // 成员不存在/不可见
+		40003: "userid",      // 无效 userid
 	}
 	for code, want := range cases {
 		got := wecomErrHint(code)

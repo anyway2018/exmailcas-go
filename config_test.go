@@ -19,6 +19,9 @@ func setValidConfig(t *testing.T) {
 		"WXWORK_CONTACT_SECRET": "contact_secret_example",
 		"EXMAIL_CORPID":         "ww_example",
 		"EXMAIL_LOGIN_SECRET":   "login_secret_example",
+		// 默认来源已改为 wecom_oauth（方案 C），其必填项一并注入
+		"MYSQL_DSN":      "user:pass@tcp(127.0.0.1:3306)/mailcas?parseTime=true",
+		"WXWORK_AGENTID": "1000002",
 	}
 	for k, v := range required {
 		t.Setenv(k, v)
@@ -27,7 +30,7 @@ func setValidConfig(t *testing.T) {
 		"SCHOOL_NAME", "LISTEN_ADDR", "LOGIN_PATH", "CAS_LOGIN_PATH",
 		"CAS_VALIDATE_PATH", "MAIL_RESOLVER", "WXWORK_USERID_TEMPLATE",
 		"WXWORK_MAIL_FIELD", "HTTP_TIMEOUT_SEC", "TOKEN_CACHE_SKEW_SEC", "LOG_LEVEL",
-		"WXWORK_AGENTID", "MYSQL_DSN", "WXWORK_CALLBACK_PATH", "WXWORK_STATE_TTL_SEC",
+		"WXWORK_CALLBACK_PATH", "WXWORK_STATE_TTL_SEC",
 		"WXWORK_MAPPING_TTL_DAYS", "WXWORK_MAIL_ALLOW_DOMAINS", "WXWORK_API_BASE",
 		"WXWORK_AUTHORIZE_BASE",
 	} {
@@ -44,8 +47,8 @@ func TestLoadConfigValid(t *testing.T) {
 	if cfg.LoginPath != "/login" || cfg.CASLoginPath != "/login" || cfg.CASValidatePath != "/serviceValidate" {
 		t.Fatalf("默认路径不符: %+v", cfg)
 	}
-	if cfg.MailResolver != "wecom" || cfg.WecomMailField != "biz_mail" || cfg.WecomUserIDTemplate != "{uid}" {
-		t.Fatalf("默认映射配置不符: %+v", cfg)
+	if cfg.MailResolver != "wecom_oauth" || cfg.WecomMailField != "biz_mail" || cfg.WecomUserIDTemplate != "{uid}" {
+		t.Fatalf("默认映射配置不符（默认来源应为 wecom_oauth）: %+v", cfg)
 	}
 	if cfg.serviceURL() != "https://mailcas.example.edu.cn/login" {
 		t.Fatalf("serviceURL 不符: %s", cfg.serviceURL())
@@ -195,6 +198,11 @@ func TestLoadConfigInvalidValues(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			setValidConfig(t)
+			// 邮箱字段白名单仅在 wecom（通讯录）模式下校验；
+			// 默认来源已是 wecom_oauth，需显式切回 wecom 才能触发该项校验。
+			if tc.key == "WXWORK_MAIL_FIELD" {
+				t.Setenv("MAIL_RESOLVER", "wecom")
+			}
 			t.Setenv(tc.key, tc.val)
 			if _, err := loadConfig(); err == nil {
 				t.Fatalf("%s=%q 应校验失败", tc.key, tc.val)

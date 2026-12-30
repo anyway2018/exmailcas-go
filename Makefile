@@ -55,9 +55,9 @@ check-env:
 	done
 	@if grep -qE '^([A-Z_]+)=请填写' .env; then echo ".env 中仍有「请填写」占位符，请先填真实值"; exit 1; fi
 	@if grep -qE '^(WXWORK_CORPID|EXMAIL_CORPID)=ww_xxxx' .env; then echo ".env 中 corpid 仍为占位符 ww_xxxxxxxxxxxx，请填写真实 corpid"; exit 1; fi
-	@if grep -qE '^MAIL_RESOLVER=wecom_oauth' .env; then \
+	@if ! grep -qE '^MAIL_RESOLVER=wecom[[:space:]]*$$' .env; then \
 	  for k in MYSQL_DSN WXWORK_AGENTID; do \
-	    grep -qE "^$$k=.+" .env || { echo "wecom_oauth 模式缺少必填项 $$k"; exit 1; }; \
+	    grep -qE "^$$k=.+" .env || { echo "wecom_oauth 模式（默认）缺少必填项 $$k"; exit 1; }; \
 	  done; \
 	  if grep -qE '^MYSQL_DSN=.*请填写' .env; then echo "MYSQL_DSN 仍含「请填写」占位符"; exit 1; fi; \
 	fi

@@ -1,5 +1,14 @@
 # 变更记录
 
+## v3.5.0 — 事实修正：敏感字段一律需成员授权（含存量应用），默认来源切换为 wecom_oauth
+
+- **【事实修正】「2022-06-20 前的老应用可直读敏感字段」表述全部纠正**：早期官方公告曾豁免 2022-06-20 之前创建的存量自建应用（可继续通过通讯录 `user/get` 直读 `biz_mail`/`email`），但**实测（2026-12）存量应用同样取不到**，与官方社区现行答复一致（敏感信息需走 OAuth2 授权链接）。现口径：**邮箱/企业邮箱等敏感字段一律需成员 OAuth2 授权（方案 C），与应用创建时间无关**。代码注释、空字段诊断、`48009` 提示、`.env.example`、README、docs/00~04 中所有「须用老应用/老应用可直读」的失实表述已同步修正。
+- **【行为变化】默认 `MAIL_RESOLVER` 由 `wecom` 改为 `wecom_oauth`（方案 C）**：通讯录路线对任何应用都已不可用，默认值不应再指向失效路线。**升级注意**：显式配置 `MAIL_RESOLVER=wecom` 的部署不受影响（仍可加载，仅告警）；未配置该项的部署升级后默认走 `wecom_oauth`，必须补配 `MYSQL_DSN` 与 `WXWORK_AGENTID`，否则拒绝启动（fail fast）。
+- **【弃用】`wecom` 通讯录模式标记为已失效**：仅保留历史兼容，`newServer` 启动时输出弃用告警并指引迁移 `wecom_oauth`；该模式实际登录将全部兜底。
+- **【诊断】空字段报错与 `48009` 提示重写**：不再归因于「应用过新」或「成员未设置」，统一指向「敏感字段一律需成员 OAuth2 授权（含存量应用）」并给出可操作的迁移指引。
+- **【自检】`make check-env` 对齐新默认**：未显式配置 `MAIL_RESOLVER=wecom` 时（含缺省），按 `wecom_oauth` 检查 `MYSQL_DSN`/`WXWORK_AGENTID` 必填与占位符。
+- **【测试】** 更新提示文案断言；新增 `TestNewServerWecomDeprecationWarning`（弃用告警）、`TestLoadConfigWecomExplicitCompat`（显式 wecom 兼容）；默认值断言改为 `wecom_oauth`，配置夹具注入 oauth 必填项。
+
 ## v3.4.0 — 方案 C：企业微信 OAuth2 成员授权取 biz_mail 落 MySQL（wecom_oauth）
 
 - **【新功能】新增 `MAIL_RESOLVER=wecom_oauth` 映射来源**：按《企业微信授权对接腾讯邮箱SSO开发说明文档》方案 C 实现「一次授权、长期复用、失效自愈」。CAS 校验拿到工号后查 MySQL 映射表 `exmail_mapping`，命中直接换 `login_url` 无感进邮箱；未命中 302 到企微授权页（`scope=snsapi_privateinfo` + `agentid` + 一次性 `state`），成员点「同意」后回调内**同一请求**完成 `getuserinfo(code)` → `getuserdetail(ticket)` → 校验落库 → 换链接跳转。**新建自建应用即可用**，不再依赖 2022-06-20 前的老应用；默认 `wecom` 模式行为完全不变。

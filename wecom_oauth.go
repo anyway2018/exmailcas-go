@@ -54,7 +54,8 @@ type authorizationResolver interface {
 //	             -> 未命中返回 errNeedAuthorization，主流程 302 授权页
 //	回调内同步完成 code -> userid+user_ticket -> biz_mail -> 落库
 //
-// 与通讯录 wecomResolver 的关键区别：不依赖 2022-06-20 前创建的老应用，
+// 通讯录 wecomResolver 已取不到邮箱等敏感字段（新老应用一律需成员授权，
+// 2022-06-20 前的存量应用实测同样不行），本实现是当前唯一可行的企微邮箱来源：
 // 新建自建应用即可用，但每个成员首次需点一次「同意」（双授权原则：
 // 管理员勾选邮箱敏感字段 + 成员本人确认，两者都满足才返回 biz_mail）。
 type wecomOAuthResolver struct {

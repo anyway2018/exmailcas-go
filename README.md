@@ -6,17 +6,17 @@
 
 配置驱动的 **CAS → 腾讯企业邮** 单点登录网关（Go 标准库实现）。
 
-> 用户点击单点链接 → 校验学校 CAS 2.0 登录态拿到工号 → 按配置把工号映射为「企业邮箱」`biz_mail`（企业微信通讯录直取，或 OAuth2 成员授权 + MySQL 映射）→ 换取腾讯企业邮一次性免密链接 → 302 跳转进邮箱。
+> 用户点击单点链接 → 校验学校 CAS 2.0 登录态拿到工号 → 按配置把工号映射为「企业邮箱」`biz_mail`（默认：OAuth2 成员授权 + MySQL 映射；通讯录直取已失效）→ 换取腾讯企业邮一次性免密链接 → 302 跳转进邮箱。
 
 **适用场景**：任何使用 CAS 统一身份认证、并使用腾讯企业邮（或企业微信「企业邮箱」）的学校。每所学校下载本项目后，在**自己的一台服务器**上用 `docker compose` 独立部署一个实例，只需改 `.env`、不需要改代码。
 
-> **企业微信前提**：默认映射（`MAIL_RESOLVER=wecom`）依赖企业微信 `user/get` 返回 `biz_mail`。企业微信自 2022-06-20 起不再向新建的自建应用返回邮箱/企业邮箱等敏感字段（表现为 `errcode=0` 但 `biz_mail` 为空，成员资料页仍显示有邮箱）。因此需使用**创建于 2022-06-20 之前的自建应用**；若学校没有这样的应用，改用内置的 **`MAIL_RESOLVER=wecom_oauth`（方案 C：OAuth2 成员授权 + MySQL 映射，新应用即可用，成员首次点一次「同意」后长期无感）**，或其他 `MailResolver` 数据源（CAS 属性、LDAP 等），详见 [配置参考](docs/00-配置参考.md)。
+> **企业微信前提**：邮箱/企业邮箱（`biz_mail`）等敏感字段**一律需成员 OAuth2 授权**——早期官方公告曾豁免 2022-06-20 之前创建的存量自建应用，但实测（2026-12）存量应用同样无法通过通讯录 `user/get` 取到（表现为 `errcode=0` 但字段为空，成员资料页仍显示有邮箱）。因此默认且唯一可行的企微路线是 **`MAIL_RESOLVER=wecom_oauth`（方案 C：OAuth2 成员授权 + MySQL 映射，新建自建应用即可用，成员首次点一次「同意」后长期无感）**；`wecom` 通讯录模式已失效、仅保留历史兼容（启动告警）。不希望成员手工授权的学校可改用其他 `MailResolver` 数据源（CAS 属性、LDAP 等），详见 [配置参考](docs/00-配置参考.md)。
 
 ## 核心特性
 
 - **零代码接入**：全部学校差异（CAS 地址与路径、回调路由、工号→邮箱映射、兜底地址、超时）都通过环境变量配置，代码不含任何学校专属默认值。
-- **极简依赖**：唯一第三方依赖为 MySQL 驱动（纯 Go，仅 `wecom_oauth` 模式实际连库）；默认 `wecom` 模式仍是单二进制 + 单容器，适合学校内网离线编译与部署。
-- **默认无状态**：token 仅缓存在进程内存；默认模式无 MySQL / Redis 依赖，重启即重新取 token。`wecom_oauth` 模式仅增加一张 MySQL 映射表（启动自动建表）。
+- **极简依赖**：唯一第三方依赖为 MySQL 驱动（纯 Go）；默认 `wecom_oauth` 模式仅增加一张 MySQL 映射表（启动自动建表），无 Redis，适合学校内网离线编译与部署。
+- **token 无状态**：token 仅缓存在进程内存，重启即重新获取；映射以 MySQL 为唯一可信源。已失效的 `wecom` 兼容模式不打开任何数据库连接。
 - **安全基线**：只读根文件系统、非 root 运行、丢弃全部 capabilities、TLS 证书校验、结构化脱敏日志、`Cache-Control: no-store` 防重放。
 - **可观测性**：`/healthz` 健康检查、`/metrics` Prometheus 指标、构建版本注入。
 - **一键 HTTPS**：可选 `tls` profile 内置 Nginx + Certbot 容器，自动申请与续期 Let's Encrypt 证书、80 跳 443、`/metrics` 不对外暴露，无需宿主机 cron 或挂载 `docker.sock`。
@@ -51,7 +51,7 @@ curl http://127.0.0.1:8080/metrics   # 查看指标与 mailcas_build_info
   └─ 带 ticket=ST-xxx（CAS 登录完成后回调）
         │
         ├─ 1. 校验 CAS 票据，取得身份标识（通常是工号）
-        ├─ 2. 按配置把工号映射为邮箱账号（wecom：通讯录 biz_mail；wecom_oauth：查 MySQL 映射，未命中走授权）
+        ├─ 2. 按配置把工号映射为邮箱账号（默认 wecom_oauth：查 MySQL 映射，未命中走授权；wecom 通讯录模式已失效）
         ├─ 3. 校验账号状态（已禁用/已退出成员直接兜底拦截）
         ├─ 4. 用邮箱账号换取企业邮一次性免密登录链接（约 300 秒有效）
         └─ 5. 302 跳转进入企业邮
@@ -66,7 +66,7 @@ mailcas-go/
 ├── main.go               # 入口、路由、优雅退出、panic 恢复、日志初始化
 ├── config.go             # 配置加载、校验、service/CAS URL 构造、脱敏配置摘要
 ├── resolver.go           # MailResolver 接口与映射来源工厂（可插拔）
-├── wecom.go              # wecomResolver：企业微信通讯录 gettoken + user/get
+├── wecom.go              # wecomResolver：通讯录 gettoken + user/get（已失效，仅保留兼容）
 ├── wecom_oauth.go        # wecomOAuthResolver：方案 C OAuth2 授权 + state 防重放 + 自愈
 ├── mapping_store.go      # MySQL 映射存储（exmail_mapping，启动自动建表）
 ├── cas.go                # CAS 2.0 ST 票据校验（XML）

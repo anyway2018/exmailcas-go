@@ -7,8 +7,8 @@ import (
 	"time"
 
 	// MySQL 驱动：本项目唯一的第三方直接依赖（纯 Go，无 cgo）。
-	// 仅在 MAIL_RESOLVER=wecom_oauth 时实际建立连接；
-	// 默认 wecom（通讯录）模式下不打开任何数据库连接。
+	// 仅在 MAIL_RESOLVER=wecom_oauth（默认）时实际建立连接；
+	// 已失效的 wecom（通讯录）兼容模式下不打开任何数据库连接。
 	_ "github.com/go-sql-driver/mysql"
 )
 

@@ -53,6 +53,11 @@ func newServer(cfg *Config, logger *slog.Logger) (*server, error) {
 		logger:  logger,
 		mapping: store,
 	}
+	if cfg.MailResolver == "wecom" {
+		logger.Warn("MAIL_RESOLVER=wecom（通讯录 user/get）已失效：企业微信敏感字段（biz_mail/email 等）" +
+			"一律需成员 OAuth2 授权，2022-06-20 之前创建的存量应用实测同样取不到。" +
+			"该模式仅保留历史兼容，实际登录将全部兜底；请改用 MAIL_RESOLVER=wecom_oauth（方案 C：成员授权 + MySQL 映射）")
+	}
 	if cfg.MailResolver == "wecom_oauth" && len(cfg.WecomMailAllowDomains) == 0 {
 		logger.Warn("未配置 WXWORK_MAIL_ALLOW_DOMAINS：biz_mail 仅做基本格式校验，" +
 			"建议配置学校企业邮域名白名单，防止个人邮箱或异常值入库")
