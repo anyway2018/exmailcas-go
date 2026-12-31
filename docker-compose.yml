@@ -5,6 +5,7 @@ services:
       args:
         VERSION: ${VERSION:-dev}
         COMMIT: ${COMMIT:-none}
+        GOPROXY: ${GOPROXY:-https://goproxy.cn,direct}
     image: mailcas-go:latest
     container_name: mailcas-go
     restart: unless-stopped

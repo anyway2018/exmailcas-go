@@ -1,5 +1,11 @@
 # 变更记录
 
+## v3.6.6 — 构建默认走国内 Go 代理 + 容器重启排障指引（无服务行为变化）
+
+- **【现场问题修复】** 学校现场 `docker compose up -d --build` 时 `go mod download` 因 `proxy.golang.org` 超时失败（中国大陆普遍不可达）。Dockerfile 增加 `ARG GOPROXY=https://goproxy.cn,direct` + `ENV GOPROXY`，compose 构建参数同步透传（可用 `.env` 或 `--build-arg` 覆盖为官方/校内代理）。此前学校需手工 sed Dockerfile，现开箱即用。
+- **【文档】** `docs/06` 6.3 节新增「容器反复重启（Restarting (1)）」排障表：这是程序 fail fast 而非 Docker 故障，先 `docker logs --tail 50 mailcas-go`，按报错对号入座（配置缺失/占位符、DSN 主机写 127.0.0.1 的容器语义陷阱、防火墙不通、Access denied 的授权 host 须为宿主机 IP、侧表未建/列级授权不足、监听失败）；并说明 GOPROXY 默认值、基础镜像拉取慢属 Docker Hub 网络问题、未传 VERSION 时 build_info 显示 dev 不影响功能。`docs/02` 离线构建说明同步 GOPROXY 默认值。
+- Go 源码、go.mod/go.sum 无任何变化；v3.6.3 现场手工加 GOPROXY 的改法与本修复等效，可继续测试。
+
 ## v3.6.5 — 同类缺陷修复：SSL 脚本的 .env 加载（无服务行为变化）
 
 - **【阻断修复】** `scripts/ssl-setup.sh` 与 `scripts/ssl-renew.sh` 存在与 v3.6.4 所修 `make run` 相同的缺陷：`set -a; . ./.env` 整体 source 会被 DSN 值中的 `tcp(...)` 括号触发 shell 语法错误，**静默丢失该行之后所有变量**——而 `TLS_DOMAIN` / `TLS_EMAIL` 恰在模板末尾，导致启用 HTTPS 时脚本误报「未设置 TLS_DOMAIN」。两脚本改为与 Makefile 相同的逐行 `IFS='=' read` 解析导出（跳过注释/空行/非法键名，剔除 CRLF）。已实测：含括号 DSN 的夹具下末尾 TLS 变量完整读取；`bash -n` 语法检查通过。
