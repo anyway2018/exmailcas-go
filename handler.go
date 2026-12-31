@@ -126,13 +126,39 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		// 成员点「同意」后由 /wecom/callback 完成落库并继续登录。
 		if errors.Is(err, errNeedAuthorization) {
 			if ar, ok := s.resolver.(authorizationResolver); ok {
+				// 外部浏览器（非企微客户端）打开时，直接 302 到授权页只会看到
+				// 「请在企业微信客户端打开链接」。改为通过企微应用消息把授权卡片
+				// 推送给本人，浏览器展示可读指引页；推送失败则退回原 302 行为。
+				notifier, pushOn := s.resolver.(authMessageNotifier)
+				pushOn = pushOn && s.shouldSendAuthMessage(r)
+				now := time.Now()
+				var (
+					st      authWaitState
+					waiting bool
+				)
+				if pushOn {
+					// 指引页会自动刷新回这里：已推送且卡片仍在有效期内时只重绘页面，
+					// 不重新签发 state、不重复推送卡片（详见 wecom_notify.go）。
+					st, waiting = s.authWaitState(r, uid)
+					if waiting && now.Before(st.Expires) {
+						s.handleAuthMessageSent(w, r)
+						return
+					}
+					if waiting && st.Count >= authWaitMaxRenew {
+						s.clearAuthWaitCookie(w, r)
+						s.handleAuthLinkExpired(w, r)
+						return
+					}
+				}
 				authURL, aerr := ar.AuthorizationRedirect(ctx, uid)
 				if aerr == nil {
-					// 外部浏览器（非企微客户端）打开时，直接 302 到授权页只会看到
-					// 「请在企业微信客户端打开链接」。改为通过企微应用消息把授权卡片
-					// 推送给本人，浏览器展示可读指引页；推送失败则退回原 302 行为。
-					if n, ok := s.resolver.(authMessageNotifier); ok && s.shouldSendAuthMessage(r) {
-						if nerr := n.NotifyAuthorization(ctx, uid, authURL); nerr == nil {
+					if pushOn {
+						if nerr := notifier.NotifyAuthorization(ctx, uid, authURL); nerr == nil {
+							count := 1
+							if waiting {
+								count = st.Count + 1
+							}
+							s.setAuthWaitCookie(w, uid, now.Add(s.authWaitCookieTTL()), count)
 							s.logger.Info("auth card pushed to wecom",
 								append(logBase, "uid", uid,
 									"elapsed_ms", time.Since(start).Milliseconds())...)
@@ -144,6 +170,7 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 									"elapsed_ms", time.Since(start).Milliseconds())...)
 						}
 					}
+					s.clearAuthWaitCookie(w, r)
 					s.logger.Info("redirect to wecom authorization",
 						append(logBase, "uid", uid)...)
 					noStoreRedirect(w, r, authURL)
@@ -155,6 +182,7 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		// 业务错误（中间库无此 uid / 状态异常 / 邮箱域名不符等）：
 		// 给用户可读的原因，而不是默默跳到邮箱登录页让其反复重试。
 		if ufe, ok := asUserFacingError(err); ok {
+			s.clearAuthWaitCookie(w, r)
 			s.metrics.incFailure("user_error")
 			s.logger.Warn("login rejected by business rule",
 				append(logBase, "uid", uid, "code", ufe.code, "err", err,
@@ -162,6 +190,7 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			s.handleUserFacingError(w, r, ufe)
 			return
 		}
+		s.clearAuthWaitCookie(w, r)
 		s.metrics.incFailure("resolve")
 		s.logger.Warn("mail resolve failed",
 			append(logBase, "uid", uid, "err", err, "elapsed_ms", time.Since(start).Milliseconds())...)
@@ -169,6 +198,8 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 映射已就绪（首次授权完成后的自动刷新会走到这里）：清掉等待状态再完成登录。
+	s.clearAuthWaitCookie(w, r)
 	s.finishLogin(w, r, uid, info, start)
 }
 

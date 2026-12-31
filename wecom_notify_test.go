@@ -535,3 +535,284 @@ func TestLoadConfigSendAuthMessageFlag(t *testing.T) {
 		}
 	})
 }
+
+// ----------------------------------------------------------------------------
+// 指引页自动刷新与等待状态（授权完成后原浏览器自动进入邮箱）
+// ----------------------------------------------------------------------------
+
+// loginWithCookie 带指定等待 cookie 驱动 handleLogin。
+func loginWithCookie(srv *server, target, ua string, value string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, target, nil)
+	if ua != "" {
+		req.Header.Set("User-Agent", ua)
+	}
+	if value != "" {
+		req.AddCookie(&http.Cookie{Name: authWaitCookieName, Value: value})
+	}
+	rec := httptest.NewRecorder()
+	srv.handleLogin(rec, req)
+	return rec
+}
+
+// findResponseCookie 从响应头里取指定名字的 Set-Cookie。
+func findResponseCookie(rec *httptest.ResponseRecorder, name string) *http.Cookie {
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == name {
+			return c
+		}
+	}
+	return nil
+}
+
+// TestAuthWaitValueRoundTrip 验证等待 cookie 值的编码/解析与非法输入拒绝。
+func TestAuthWaitValueRoundTrip(t *testing.T) {
+	exp := time.Unix(1735689600, 0)
+	hash := authWaitUIDHash("24548")
+	v := encodeAuthWaitValue(exp, 2, hash)
+	st, ok := parseAuthWaitValue(v)
+	if !ok {
+		t.Fatalf("合法值应解析成功: %q", v)
+	}
+	if !st.Expires.Equal(exp) || st.Count != 2 || st.UIDHash != hash {
+		t.Fatalf("解析结果不符: %+v", st)
+	}
+	bad := []string{
+		"",
+		"v2.1735689600.1." + hash,
+		"v1.abc.1." + hash,
+		"v1.0.1." + hash,
+		"v1.1735689600.0." + hash,
+		"v1.1735689600.99." + hash,
+		"v1.1735689600.1.short",
+		"v1.1735689600.1",
+	}
+	for _, b := range bad {
+		if _, ok := parseAuthWaitValue(b); ok {
+			t.Errorf("非法值不应解析成功: %q", b)
+		}
+	}
+}
+
+// TestAuthMessageSentPageAutoRefresh 验证指引页带自动刷新 meta 与说明文案，
+// 且刷新目标是同源相对路径（不含外链、不含脚本）。
+func TestAuthMessageSentPageAutoRefresh(t *testing.T) {
+	srv := &server{cfg: &Config{
+		SchoolName:    "示例大学",
+		LoginPath:     "/sso/login",
+		WecomStateTTL: 300 * time.Second,
+	}}
+	rec := httptest.NewRecorder()
+	srv.handleAuthMessageSent(rec, httptest.NewRequest(http.MethodGet, "/sso/login", nil))
+	body := rec.Body.String()
+	for _, want := range []string{
+		`<meta http-equiv="refresh" content="5;url=/sso/login">`,
+		"本页面会自动刷新",
+		"无需手动操作",
+		"5 分钟内有效",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("指引页缺少 %q", want)
+		}
+	}
+	if strings.Contains(body, "http://") || strings.Contains(body, "https://") {
+		t.Error("指引页不应包含外部资源链接")
+	}
+	if strings.Contains(body, "<script") || strings.Contains(body, "javascript:") {
+		t.Error("指引页不应包含脚本")
+	}
+}
+
+// TestExternalAuthWaitRendersWithoutResendingCard 验证等待状态机：
+//  1. 首次推送成功写等待 cookie（HttpOnly/SameSite=Lax/Path=/login/Secure）；
+//  2. 有效期内刷新只重绘指引页，即使冷却器被清空也不重复推送；
+//  3. 卡片过期后自动补发新卡片（计数递增），最多 authWaitMaxRenew 张；
+//  4. 达到上限后展示「授权链接已过期」页：不再刷新、不再推送、清除 cookie。
+func TestExternalAuthWaitRendersWithoutResendingCard(t *testing.T) {
+	mock := newNotifyMock(t, notifyMockOpts{bizMail: "24548@stu.nfu.edu.cn"})
+	store := newMemExternalStore()
+	store.addUser("24548", "", 1, 1)
+	srv := newNotifyExternalServer(t, mock.URL, store)
+	uidHash := authWaitUIDHash("24548")
+
+	// 1. 首次：推送卡片 + 写等待 cookie count=1
+	rec := loginWithUA(srv, "/login?ticket=ST-1", uaExternalBrowser)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("首次应返回 200 指引页，实际 %d", rec.Code)
+	}
+	ck := findResponseCookie(rec, authWaitCookieName)
+	if ck == nil {
+		t.Fatal("推送成功后应写入等待 cookie")
+	}
+	st, ok := parseAuthWaitValue(ck.Value)
+	if !ok || st.Count != 1 || st.UIDHash != uidHash {
+		t.Fatalf("等待 cookie 值不符: %q (%+v)", ck.Value, st)
+	}
+	if !ck.HttpOnly || ck.SameSite != http.SameSiteLaxMode || ck.Path != "/login" || !ck.Secure || ck.MaxAge <= 0 {
+		t.Fatalf("等待 cookie 属性不符: %+v", ck)
+	}
+	if sendCalls, _, _ := mock.stats(); sendCalls != 1 {
+		t.Fatalf("应推送 1 次，实际 %d", sendCalls)
+	}
+
+	// 2. 有效期内刷新：只重绘，不推送（故意清掉冷却记录，确保拦截来自等待状态）
+	srv.resolver.(*externalDBResolver).notify.forget("24548")
+	rec = loginWithCookie(srv, "/login?ticket=ST-2", uaExternalBrowser, ck.Value)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("等待期内刷新应返回 200 指引页，实际 %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `http-equiv="refresh"`) {
+		t.Error("等待期内重绘的指引页仍应带自动刷新")
+	}
+	if sendCalls, _, _ := mock.stats(); sendCalls != 1 {
+		t.Fatalf("等待期内刷新不应重复推送，sendCalls=%d", sendCalls)
+	}
+
+	// 3. 卡片过期（count=1 < 上限）：自动补发，计数变 2
+	srv.resolver.(*externalDBResolver).notify.forget("24548")
+	expired1 := encodeAuthWaitValue(time.Now().Add(-time.Second), 1, uidHash)
+	rec = loginWithCookie(srv, "/login?ticket=ST-3", uaExternalBrowser, expired1)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("卡片过期应补发并返回指引页，实际 %d", rec.Code)
+	}
+	ck = findResponseCookie(rec, authWaitCookieName)
+	if st, ok = parseAuthWaitValue(ck.Value); !ok || st.Count != 2 {
+		t.Fatalf("补发后计数应为 2，实际 %q", ck.Value)
+	}
+	if sendCalls, _, _ := mock.stats(); sendCalls != 2 {
+		t.Fatalf("卡片过期应补发 1 次，sendCalls=%d", sendCalls)
+	}
+
+	// 4. 再次过期（count=2）：再补发一次，计数变 3（达到上限）
+	srv.resolver.(*externalDBResolver).notify.forget("24548")
+	expired2 := encodeAuthWaitValue(time.Now().Add(-time.Second), 2, uidHash)
+	rec = loginWithCookie(srv, "/login?ticket=ST-4", uaExternalBrowser, expired2)
+	ck = findResponseCookie(rec, authWaitCookieName)
+	if st, ok = parseAuthWaitValue(ck.Value); !ok || st.Count != 3 {
+		t.Fatalf("第二次补发后计数应为 3，实际 %q", ck.Value)
+	}
+	if sendCalls, _, _ := mock.stats(); sendCalls != 3 {
+		t.Fatalf("应共推送 3 次，sendCalls=%d", sendCalls)
+	}
+
+	// 5. 计数已达上限：展示过期页，不再推送、不再自动刷新，并清除 cookie
+	srv.resolver.(*externalDBResolver).notify.forget("24548")
+	expired3 := encodeAuthWaitValue(time.Now().Add(-time.Second), 3, uidHash)
+	rec = loginWithCookie(srv, "/login?ticket=ST-5", uaExternalBrowser, expired3)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("达到上限应返回过期提示页，实际 %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "授权链接已过期") || !strings.Contains(body, `href="/login"`) {
+		t.Errorf("过期页内容不符: %s", body)
+	}
+	if strings.Contains(body, `http-equiv="refresh"`) {
+		t.Error("过期页不应再自动刷新")
+	}
+	if clr := findResponseCookie(rec, authWaitCookieName); clr == nil || clr.MaxAge >= 0 {
+		t.Error("过期页应清除等待 cookie")
+	}
+	if sendCalls, _, _ := mock.stats(); sendCalls != 3 {
+		t.Fatalf("达到上限后不应再推送，sendCalls=%d", sendCalls)
+	}
+}
+
+// TestAuthWaitCookieBoundToUID 验证等待 cookie 绑定本人：换人/伪造哈希不命中等待分支。
+func TestAuthWaitCookieBoundToUID(t *testing.T) {
+	mock := newNotifyMock(t, notifyMockOpts{bizMail: "24548@stu.nfu.edu.cn"})
+	store := newMemExternalStore()
+	store.addUser("24548", "", 1, 1)
+	srv := newNotifyExternalServer(t, mock.URL, store)
+
+	// 拿着别人的（有效期内、count=2）等待 cookie 来登录：应视为无等待状态，正常推送并重置计数为 1
+	other := encodeAuthWaitValue(time.Now().Add(5*time.Minute), 2, authWaitUIDHash("99999"))
+	rec := loginWithCookie(srv, "/login?ticket=ST-1", uaExternalBrowser, other)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("应正常推送并返回指引页，实际 %d", rec.Code)
+	}
+	if sendCalls, _, _ := mock.stats(); sendCalls != 1 {
+		t.Fatalf("他人等待状态不应抑制推送，sendCalls=%d", sendCalls)
+	}
+	ck := findResponseCookie(rec, authWaitCookieName)
+	if st, ok := parseAuthWaitValue(ck.Value); !ok || st.Count != 1 || st.UIDHash != authWaitUIDHash("24548") {
+		t.Fatalf("应写入本人 count=1 的等待 cookie，实际 %q", ck.Value)
+	}
+}
+
+// TestExternalAuthWaitAutoEntersMailboxAfterAuth 验证用户在企微完成授权后，
+// 门户原浏览器标签页的自动刷新会直接进入邮箱（并清除等待 cookie）。
+func TestExternalAuthWaitAutoEntersMailboxAfterAuth(t *testing.T) {
+	mock := newNotifyMock(t, notifyMockOpts{bizMail: "24548@stu.nfu.edu.cn"})
+	store := newMemExternalStore()
+	store.addUser("24548", "", 1, 1)
+	srv := newNotifyExternalServer(t, mock.URL, store)
+
+	rec := loginWithUA(srv, "/login?ticket=ST-1", uaExternalBrowser)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("首次应返回指引页，实际 %d", rec.Code)
+	}
+	ck := findResponseCookie(rec, authWaitCookieName)
+	if ck == nil {
+		t.Fatal("应写入等待 cookie")
+	}
+	_, cards, _ := mock.stats()
+	if len(cards) != 1 {
+		t.Fatalf("应推送 1 张卡片，实际 %d", len(cards))
+	}
+	state := stateFromAuthURL(t, cards[0].URL)
+	if code, _ := callCallback(t, srv, "/wecom/callback?state="+url.QueryEscape(state)+"&code=CODE1"); code != http.StatusFound {
+		t.Fatalf("回调应完成回写并 302，实际 %d", code)
+	}
+
+	// 指引页自动刷新（带等待 cookie 回到 /login）
+	rec = loginWithCookie(srv, "/login?ticket=ST-2", uaExternalBrowser, ck.Value)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("授权完成后刷新应直接 302 进邮箱，实际 %d", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "https://exmail.example.edu.cn/sso?code=ONCE" {
+		t.Fatalf("应跳企业邮一次性登录链接，实际 %q", loc)
+	}
+	if clr := findResponseCookie(rec, authWaitCookieName); clr == nil || clr.MaxAge >= 0 {
+		t.Error("进入邮箱后应清除等待 cookie")
+	}
+	if sendCalls, _, _ := mock.stats(); sendCalls != 1 {
+		t.Fatalf("刷新进入邮箱不应再推送卡片，sendCalls=%d", sendCalls)
+	}
+}
+
+// TestWecomOAuthWaitAutoEntersAfterCallback 验证 wecom_oauth 模式同样支持
+// 「原浏览器自动刷新进入邮箱」。
+func TestWecomOAuthWaitAutoEntersAfterCallback(t *testing.T) {
+	mock := newNotifyMock(t, notifyMockOpts{bizMail: "shi@example.edu.cn"})
+	store := newMemMappingStore()
+	cfg := newOAuthTestConfig(mock.URL)
+	cfg.WecomSendAuthMessage = true
+	srv := newOAuthTestServer(cfg, store)
+
+	rec := loginWithUA(srv, "/login?ticket=ST-1", uaExternalBrowser)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("首次应返回指引页，实际 %d", rec.Code)
+	}
+	ck := findResponseCookie(rec, authWaitCookieName)
+	if ck == nil {
+		t.Fatal("应写入等待 cookie")
+	}
+	_, cards, _ := mock.stats()
+	if len(cards) != 1 {
+		t.Fatalf("应推送 1 张卡片，实际 %d", len(cards))
+	}
+	state := stateFromAuthURL(t, cards[0].URL)
+	if code, _ := callCallback(t, srv, "/wecom/callback?state="+url.QueryEscape(state)+"&code=CODE1"); code != http.StatusFound {
+		t.Fatalf("回调应落库并 302，实际 %d", code)
+	}
+
+	rec = loginWithCookie(srv, "/login?ticket=ST-2", uaExternalBrowser, ck.Value)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("授权完成后刷新应直接 302 进邮箱，实际 %d", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "https://exmail.example.edu.cn/sso?code=ONCE" {
+		t.Fatalf("应跳企业邮一次性登录链接，实际 %q", loc)
+	}
+	if sendCalls, _, _ := mock.stats(); sendCalls != 1 {
+		t.Fatalf("刷新进入邮箱不应再推送卡片，sendCalls=%d", sendCalls)
+	}
+}
