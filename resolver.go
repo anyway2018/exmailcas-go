@@ -35,6 +35,15 @@ type loginFailurePresenter interface {
 	PresentLoginFailure(loginErr error) error
 }
 
+// authMessageNotifier 是 MailResolver 的**可选**扩展接口：
+// 需要授权且当前不是企业微信客户端时，把带一次性 state 的授权链接
+// 通过企微应用消息推送给本人，避免外部浏览器直接跳授权页只看到
+// 「请在企业微信客户端打开链接」。wecom_oauth 与 external_db 均实现
+// （共用 oauthAPI.NotifyAuthorization）；失败时主流程退回 302 授权页。
+type authMessageNotifier interface {
+	NotifyAuthorization(ctx context.Context, uid, authURL string) error
+}
+
 // newMailResolver 按配置选择映射实现。
 // store 仅 wecom_oauth 模式需要、extStore 仅 external_db 模式需要
 // （均由 newServer 先行初始化并持有，供优雅关闭）；其他模式传 nil。

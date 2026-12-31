@@ -32,7 +32,11 @@ type Config struct {
 	WecomUserIDTemplate string // 工号到企业微信 userid 的模板，'{uid}' 代表 CAS 工号
 	WecomMailField      string // 从通讯录成员取哪个邮箱字段：biz_mail / email（仅 wecom 模式；该模式已取不到敏感字段）
 
-	// ---- 以下仅 MAIL_RESOLVER=wecom_oauth（方案 C）使用 ----
+	// WecomSendAuthMessage：非企微客户端访问且需要授权时，是否通过企微应用消息
+	// 把授权卡片推送给本人（默认 true）。wecom_oauth 与 external_db 共用。
+	WecomSendAuthMessage bool
+
+	// ---- 以下 OAuth 授权链路配置（wecom_oauth 与 external_db 共用） ----
 
 	WecomAgentID          int           // 自建应用 agentid（snsapi_privateinfo 下必填）
 	MySQLDSN              string        // 映射库 DSN，如 user:pass@tcp(host:3306)/mailcas?parseTime=true（绝不写入日志）
@@ -97,6 +101,7 @@ func loadConfig() (*Config, error) {
 		WecomUserIDTemplate:   getEnv("WXWORK_USERID_TEMPLATE", "{uid}"),
 		WecomMailField:        strings.ToLower(getEnv("WXWORK_MAIL_FIELD", "biz_mail")),
 		WecomCallbackPath:     normalizePath(getEnv("WXWORK_CALLBACK_PATH", "/wecom/callback")),
+		WecomSendAuthMessage:  parseBool(getEnv("WXWORK_SEND_AUTH_MESSAGE", "true")),
 		WecomAPIBase:          strings.TrimRight(getEnv("WXWORK_API_BASE", defaultWecomAPIBase), "/"),
 		WecomAuthorizeBase:    strings.TrimRight(getEnv("WXWORK_AUTHORIZE_BASE", defaultWecomAuthorizeBase), "/"),
 		WecomMailAllowDomains: parseList(getEnv("WXWORK_MAIL_ALLOW_DOMAINS", "")),
@@ -428,6 +433,7 @@ func (c *Config) summary() []any {
 	if c.MailResolver == "wecom_oauth" {
 		fields = append(fields,
 			"wxwork_agentid", c.WecomAgentID,
+			"wxwork_send_auth_message", c.WecomSendAuthMessage,
 			"wecom_callback", c.WecomCallbackPath,
 			"mysql", "configured", // 只标记已配置，绝不回显 DSN
 			"state_ttl", c.WecomStateTTL.String(),
@@ -440,6 +446,7 @@ func (c *Config) summary() []any {
 	if c.MailResolver == "external_db" {
 		fields = append(fields,
 			"wxwork_agentid", c.WecomAgentID,
+			"wxwork_send_auth_message", c.WecomSendAuthMessage,
 			"wecom_callback", c.WecomCallbackPath,
 			"ext_db", "configured", // 只标记已配置，绝不回显 DSN（含密码）
 			"ext_user_table", c.ExtUserTable,

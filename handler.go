@@ -128,6 +128,22 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			if ar, ok := s.resolver.(authorizationResolver); ok {
 				authURL, aerr := ar.AuthorizationRedirect(ctx, uid)
 				if aerr == nil {
+					// 外部浏览器（非企微客户端）打开时，直接 302 到授权页只会看到
+					// 「请在企业微信客户端打开链接」。改为通过企微应用消息把授权卡片
+					// 推送给本人，浏览器展示可读指引页；推送失败则退回原 302 行为。
+					if n, ok := s.resolver.(authMessageNotifier); ok && s.shouldSendAuthMessage(r) {
+						if nerr := n.NotifyAuthorization(ctx, uid, authURL); nerr == nil {
+							s.logger.Info("auth card pushed to wecom",
+								append(logBase, "uid", uid,
+									"elapsed_ms", time.Since(start).Milliseconds())...)
+							s.handleAuthMessageSent(w, r)
+							return
+						} else {
+							s.logger.Warn("push auth card failed, fallback to redirect",
+								append(logBase, "uid", uid, "err", nerr,
+									"elapsed_ms", time.Since(start).Milliseconds())...)
+						}
+					}
 					s.logger.Info("redirect to wecom authorization",
 						append(logBase, "uid", uid)...)
 					noStoreRedirect(w, r, authURL)

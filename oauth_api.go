@@ -27,6 +27,7 @@ type oauthAPI struct {
 	apiBase       string      // 默认 defaultWecomAPIBase（含 /cgi-bin），测试可注入 httptest
 	authorizeBase string      // 默认 defaultWecomAuthorizeBase，测试可注入 httptest
 	logger        *slog.Logger
+	notify        *authNotifyLimiter // 授权卡片推送冷却（见 wecom_notify.go）
 }
 
 // expectedUserID 按 WXWORK_USERID_TEMPLATE 把 CAS 工号渲染为企微 userid。
@@ -173,6 +174,12 @@ func (a *oauthAPI) consumeStateAndFetch(ctx context.Context, states *oauthStateS
 	uid, ok := states.consume(state)
 	if !ok {
 		return "", "", errStateInvalid
+	}
+
+	// 卡片（或授权页）已被消费：清除推送冷却记录，若本次授权后续失败
+	// （如未开通企业邮箱），用户重新登录时能收到一张新的授权卡片。
+	if a.notify != nil {
+		a.notify.forget(a.expectedUserID(uid))
 	}
 
 	userid, ticket, err := a.exchangeCode(ctx, code)

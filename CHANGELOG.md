@@ -1,5 +1,15 @@
 # 变更记录
 
+## v3.7.0 — 企微应用消息推送授权卡片（外部浏览器不再只看到「请在企微客户端打开」）
+
+- **【新功能】** `wecom_oauth` 与 `external_db` 两种 OAuth 模式共用的体验优化：外部浏览器（UA 不含 `wxwork`/`wecom`）访问登录入口、CAS 通过且需要授权（`mail`/映射为空）时，不再直接 302 到企微 OAuth 授权页（外部浏览器只会显示「请在企业微信客户端打开链接」），而是：
+  1. 服务端调用企微 `message/send` 接口（复用自建应用 `WXWORK_CONTACT_SECRET` + `WXWORK_AGENTID` 与同一 access_token 缓存）向本人企微推送一条 **textcard** 应用消息「登录企业邮箱需要授权」，卡片链接即带一次性 state 的授权页 URL（无需再走 CAS，5 分钟内有效）；
+  2. 浏览器展示可读指引页「授权消息已发送到你的企业微信」（无外链、无脚本、不含 uid/邮箱/授权链接，`no-store`）；成员在企微点卡片 → 同意 → 回调回写 → 自动进邮箱；
+  3. **失败自动兜底**：推送失败（如成员不在应用可见范围 `81013`、接口限流、网络抖动）记录 `push auth card failed, fallback to redirect` 并退回原 302 授权页行为；企微内置浏览器打开仍直接 302 授权页，不发消息。
+- **【安全与稳定性】** 同一成员 60 秒内不重复推送（冷却去重，避免应用消息频率限制）；授权回调消费 state 后清除冷却记录（卡片被消费但授权失败时，重新登录能收到新卡片而非被旧卡片拦住）；`message/send` 遇 token 失效（42001 等）自动刷新重试一次；所有错误只记 errcode/errmsg，不含 token；指引页占位符经 `html.EscapeString` 转义。
+- **【配置】** 新增 `WXWORK_SEND_AUTH_MESSAGE`（默认 `true`，`false` 关闭）；启动日志摘要增加 `wxwork_send_auth_message`；`.env.example`、`docs/00`、`docs/03`、`docs/04`、`docs/05`、`docs/06`（T15/T16 用例与 FAQ）、`docs/01`、README 同步更新。
+- **【验证】** 新增 `wecom_notify_test.go` 11 组用例（UA 识别、冷却器、推送成功→回调回写端到端、企微内直跳、开关关闭、发送失败退回 302、token 过期重试、冷却去重、回调消费 state 后重发、wecom_oauth 共用链路、指引页转义、配置默认值/关闭/摘要）；全量 144 个测试函数 `go test -race` 全绿，覆盖率 84.0%，`gofmt`/`go vet`/`staticcheck` 无告警。
+
 ## v3.6.6 — 构建默认走国内 Go 代理 + 容器重启排障指引（无服务行为变化）
 
 - **【现场问题修复】** 学校现场 `docker compose up -d --build` 时 `go mod download` 因 `proxy.golang.org` 超时失败（中国大陆普遍不可达）。Dockerfile 增加 `ARG GOPROXY=https://goproxy.cn,direct` + `ENV GOPROXY`，compose 构建参数同步透传（可用 `.env` 或 `--build-arg` 覆盖为官方/校内代理）。此前学校需手工 sed Dockerfile，现开箱即用。

@@ -45,6 +45,7 @@ func newExternalDBResolver(client *http.Client, cfg *Config, store externalStore
 			apiBase:       cfg.WecomAPIBase,
 			authorizeBase: cfg.WecomAuthorizeBase,
 			logger:        logger,
+			notify:        newAuthNotifyLimiter(authNotifyCooldown),
 		},
 		store:  store,
 		states: newOAuthStateStore(cfg.WecomStateTTL, 10000),

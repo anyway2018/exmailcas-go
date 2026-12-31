@@ -19,6 +19,7 @@
 - **零代码接入**：全部学校差异（CAS 地址与路径、回调路由、工号→邮箱映射、兜底地址、超时）都通过环境变量配置，代码不含任何学校专属默认值。
 - **极简依赖**：唯一第三方依赖为 MySQL 驱动（纯 Go）；`wecom_oauth` 模式仅增加一张自建 MySQL 映射表（启动自动建表），`external_db` 模式直接用校方现成中间库（不建表），无 Redis，适合学校内网离线编译与部署。
 - **token 无状态**：token 仅缓存在进程内存，重启即重新获取；映射以 MySQL 为唯一可信源。已失效的 `wecom` 兼容模式不打开任何数据库连接。
+- **首次授权不卡外部浏览器**：`wecom_oauth` / `external_db` 模式下，非企微客户端访问且邮箱为空时，通过企微「应用消息」把授权卡片（含一次性授权链接）推送给本人并在浏览器展示指引页；企微客户端内仍直接跳授权页，推送失败自动退回 302。默认开启，`WXWORK_SEND_AUTH_MESSAGE=false` 可关闭。
 - **安全基线**：只读根文件系统、非 root 运行、丢弃全部 capabilities、TLS 证书校验、结构化脱敏日志、`Cache-Control: no-store` 防重放。
 - **可观测性**：`/healthz` 存活检查、`/readyz` 就绪检查（探测映射库）、`/metrics` Prometheus 指标、构建版本注入。
 - **一键 HTTPS**：可选 `tls` profile 内置 Nginx + Certbot 容器，自动申请与续期 Let's Encrypt 证书、80 跳 443、`/metrics` 不对外暴露，无需宿主机 cron 或挂载 `docker.sock`。
